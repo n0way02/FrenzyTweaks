@@ -1,0 +1,26 @@
+[
+  {
+    "Author": "n0way02",
+    "Name": "FrenzyTweaks",
+    "InternalName": "FrenzyTweaks",
+    "AssemblyVersion": "1.0.0.0",
+    "Punchline": "All-in-One FFXIV QoL & Automation Tweaks — featuring Keybound Brawler Auto-Typer & Auto-Loop!",
+    "Description": "Modular All-in-One Quality-of-Life & Automation tweaks plugin for FFXIV (Dalamud). Currently features the Keybound Brawler module (high-performance Saucy Direct Engine auto-typer, smart Barrier/Cast priority, Forbidden Cast protection, Solo/Party Auto-Loop farmer & compact Mini HUD), with more tweaks coming soon! Bilingual EN / PT-BR UI.",
+    "Changelog": "v1.0.0.0: Initial release of FrenzyTweaks (All-in-One modular QoL & Automation suite) featuring the Gold Saucer Keybound Brawler module (Saucy Direct Engine, Solo/Party Auto-Loop farm, Barrier priority, Forbidden Cast pause & Mini HUD)!",
+    "ApplicableVersion": "any",
+    "DalamudApiLevel": 15,
+    "RepoUrl": "https://github.com/n0way02/FrenzyTweaks",
+    "DownloadLinkInstall": "https://n0wayplugins.discloud.app/download/FrenzyTweaks",
+    "DownloadLinkTesting": "https://n0wayplugins.discloud.app/download/FrenzyTweaks",
+    "DownloadLinkUpdate": "https://n0wayplugins.discloud.app/download/FrenzyTweaks",
+    "IconUrl": "https://raw.githubusercontent.com/n0way02/FrenzyTweaks/main/images/icon.png",
+    "Tags": [
+      "Tweaks",
+      "QoL",
+      "Gold Saucer",
+      "Keybound Brawler",
+      "Minigame",
+      "Automation"
+    ]
+  }
+]
