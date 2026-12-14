@@ -3,7 +3,14 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Memory;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Component.GUI;
+using Lumina.Excel.Sheets;
 
 namespace FrenzyTweaks.Modules.AlliedSocieties;
 
@@ -13,28 +20,48 @@ public enum RunnerPhase
     SwitchGearset,
     Teleporting,
     ApproachingNpc,
+    AcceptingQuests,
     RunningQuests,
     Completed,
 }
 
 /// <summary>
-/// Frame-driven, non-blocking Allied Societies (Beast Tribes) daily orchestrator.
-/// Switches to the user's chosen Gearset per tribe, teleports via Lifestream, approaches the
-/// tribe's quest giver via vnavmesh, and delegates daily quest execution to Questionable/QuestFlow.
+/// Full-auto, frame-driven Allied Societies (Beast Tribes) daily orchestrator.
+/// 1. Equips per-tribe Gearset.
+/// 2. Teleports to the tribe's Aetheryte via Lifestream.
+/// 3. Approaches the tribe's Quest Giver via vnavmesh and dismounts.
+/// 4. Interacts with the NPC, reads SelectIconString against Lumina's Quest sheet (BeastTribe != 0),
+///    and accepts available daily quests (handling SelectIconString, Talk, JournalAccept, SelectYesno).
+/// 5. Feeds each accepted daily quest ID directly to Questionable / QuestFlow via StartSingleQuest IPC
+///    until all accepted dailies for the tribe are completed, then advances to the next tribe.
 /// </summary>
-public sealed class AlliedSocietyRunner : IDisposable
+public sealed unsafe class AlliedSocietyRunner : IDisposable
 {
     private readonly AlliedSocietiesConfig config;
     private readonly AlliedSocietyIpc ipc;
 
+    // Cached Lumina lookup of all Allied Society (Beast Tribe) quests in the client's language
+    private static readonly object QuestCacheLock = new();
+    private static bool questCacheBuilt;
+    private static readonly HashSet<ushort> AlliedQuestIds = [];
+    private static readonly Dictionary<ushort, string> AlliedQuestNameById = [];
+    private static readonly Dictionary<string, ushort> AlliedQuestIdByName = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly List<AlliedSocietyDef> queue = [];
+    private readonly HashSet<ushort> failedQuestIds = [];
+
     private int currentIndex = -1;
     private DateTime phaseEnteredUtc = DateTime.UtcNow;
     private DateTime nextActionUtc = DateTime.MinValue;
     private DateTime runnerIdleSinceUtc = DateTime.MinValue;
-    private bool sawRunnerActiveForCurrentTribe;
+
     private bool moveIssuedForCurrentTribe;
     private bool teleportIssuedForCurrentTribe;
+    private bool noMoreQuestsAtNpc;
+    private int interactAttemptsWithoutNewQuest;
+    private int lastAcceptedCountBeforeInteract;
+    private ushort currentStartedQuestId;
+    private int currentQuestRetries;
 
     public RunnerPhase Phase { get; private set; } = RunnerPhase.Idle;
     public bool IsRunning => Phase is not RunnerPhase.Idle and not RunnerPhase.Completed;
@@ -48,10 +75,48 @@ public sealed class AlliedSocietyRunner : IDisposable
     {
         this.config = config;
         this.ipc = ipc;
+        EnsureQuestCache();
+    }
+
+    private static void EnsureQuestCache()
+    {
+        if (questCacheBuilt) return;
+        lock (QuestCacheLock)
+        {
+            if (questCacheBuilt) return;
+            try
+            {
+                var sheet = Plugin.DataManager.GetExcelSheet<Quest>();
+                if (sheet != null)
+                {
+                    foreach (var row in sheet)
+                    {
+                        if (row.BeastTribe.RowId == 0) continue;
+                        var qId = (ushort)(row.RowId & 0xFFFF);
+                        if (qId == 0) continue;
+                        var name = row.Name.ExtractText().Trim();
+                        AlliedQuestIds.Add(qId);
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            AlliedQuestNameById[qId] = name;
+                            AlliedQuestIdByName.TryAdd(name, qId);
+                        }
+                    }
+                    questCacheBuilt = true;
+                    Plugin.Log.Info($"[AlliedSocieties] Cached {AlliedQuestIds.Count} Allied Society quests from Lumina.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Warning(ex, "[AlliedSocieties] Failed to build Lumina Allied Society quest cache.");
+            }
+        }
     }
 
     public void Start()
     {
+        EnsureQuestCache();
+
         if (!Plugin.ClientState.IsLoggedIn)
         {
             SetStatus("Log in to a character first.", "Entre em um personagem primeiro.");
@@ -66,6 +131,7 @@ public sealed class AlliedSocietyRunner : IDisposable
         }
 
         queue.Clear();
+        failedQuestIds.Clear();
         foreach (var tribe in AlliedSocietyCatalog.All)
         {
             if (config.EnabledTribes.TryGetValue(tribe.Id, out var enabled) && enabled)
@@ -93,6 +159,7 @@ public sealed class AlliedSocietyRunner : IDisposable
         ipc.StopMovement();
         Phase = RunnerPhase.Idle;
         currentIndex = -1;
+        currentStartedQuestId = 0;
         SetStatus(reasonEn ?? "Stopped.", reasonPt ?? "Parado.");
     }
 
@@ -137,6 +204,10 @@ public sealed class AlliedSocietyRunner : IDisposable
                 TickApproachingNpc(tribe, now);
                 break;
 
+            case RunnerPhase.AcceptingQuests:
+                TickAcceptingQuests(tribe, now);
+                break;
+
             case RunnerPhase.RunningQuests:
                 TickRunningQuests(tribe, now);
                 break;
@@ -152,9 +223,13 @@ public sealed class AlliedSocietyRunner : IDisposable
             return;
         }
 
-        sawRunnerActiveForCurrentTribe = false;
         moveIssuedForCurrentTribe = false;
         teleportIssuedForCurrentTribe = false;
+        noMoreQuestsAtNpc = false;
+        interactAttemptsWithoutNewQuest = 0;
+        lastAcceptedCountBeforeInteract = 0;
+        currentStartedQuestId = 0;
+        currentQuestRetries = 0;
         runnerIdleSinceUtc = DateTime.MinValue;
         EnterPhase(RunnerPhase.SwitchGearset);
     }
@@ -177,8 +252,17 @@ public sealed class AlliedSocietyRunner : IDisposable
         nextActionUtc = DateTime.UtcNow;
     }
 
+    // ── PHASE 1: Switch Gearset ──
     private void TickSwitchGearset(AlliedSocietyDef tribe, DateTime now)
     {
+        // If 0 allowances left AND 0 active allied quests in journal, stop early with helpful message
+        if (GetRemainingAllowances() == 0 && GetActiveAlliedSocietyQuests().Count == 0)
+        {
+            Stop("0/12 daily allowances remaining today.", "0/12 permissões diárias restantes hoje.");
+            Plugin.ChatGui.Print("[FrenzyTweaks] Allied Societies: 0/12 daily allowances left today.");
+            return;
+        }
+
         var desiredGearset = config.TribeGearsets.TryGetValue(tribe.Id, out var gs) ? gs : 0;
         if (desiredGearset <= 0)
         {
@@ -209,12 +293,10 @@ public sealed class AlliedSocietyRunner : IDisposable
         nextActionUtc = now.AddMilliseconds(1400);
 
         if ((now - phaseEnteredUtc).TotalSeconds > 12)
-        {
-            // Proceed even if job couldn't verify (e.g. already same job / gearset invalid)
             EnterPhase(RunnerPhase.Teleporting);
-        }
     }
 
+    // ── PHASE 2: Teleport via Lifestream ──
     private void TickTeleporting(AlliedSocietyDef tribe, DateTime now)
     {
         if (Plugin.Condition[ConditionFlag.BetweenAreas] || Plugin.Condition[ConditionFlag.BetweenAreas51] || ipc.IsLifestreamBusy())
@@ -244,8 +326,8 @@ public sealed class AlliedSocietyRunner : IDisposable
             }
             else
             {
-                // Let Questionable handle teleport if Lifestream isn't installed
-                EnterPhase(RunnerPhase.RunningQuests);
+                SetStatus("Lifestream is required to teleport between tribes!", "Lifestream é necessário para teleportar entre tribos!");
+                EnterPhase(RunnerPhase.ApproachingNpc);
             }
         }
         else
@@ -254,6 +336,7 @@ public sealed class AlliedSocietyRunner : IDisposable
         }
     }
 
+    // ── PHASE 3: Approach Tribe Quest Giver & Dismount ──
     private void TickApproachingNpc(AlliedSocietyDef tribe, DateTime now)
     {
         var player = Plugin.ObjectTable.LocalPlayer;
@@ -263,36 +346,47 @@ public sealed class AlliedSocietyRunner : IDisposable
             return;
         }
 
-        if (!ipc.HasVnavmesh || !ipc.IsVnavReady())
-        {
-            EnterPhase(RunnerPhase.RunningQuests);
-            return;
-        }
-
-        // Prefer live NPC position from ObjectTable if loaded, otherwise fallback coordinates
-        var targetPos = tribe.FallbackNpcPos;
-        foreach (var obj in Plugin.ObjectTable)
-        {
-            if (obj == null) continue;
-            if (string.Equals(obj.Name.TextValue, tribe.QuestGiverNpc, StringComparison.OrdinalIgnoreCase))
-            {
-                targetPos = obj.Position;
-                break;
-            }
-        }
-
+        var npc = FindQuestGiverNpc(tribe.QuestGiverNpc);
+        var targetPos = npc != null ? npc.Position : tribe.FallbackNpcPos;
         var dist = Vector3.Distance(player.Position, targetPos);
-        if (dist <= 8.0f || (now - phaseEnteredUtc).TotalSeconds > 35)
+
+        if (dist <= 4.2f && npc != null)
         {
             ipc.StopMovement();
-            EnterPhase(RunnerPhase.RunningQuests);
+
+            // Dismount if mounted so InteractWithObject never gets blocked in mid-air
+            if (Plugin.Condition[ConditionFlag.Mounted])
+            {
+                var am = ActionManager.Instance();
+                if (am != null) am->UseAction(ActionType.GeneralAction, 23);
+                SetStatus($"Dismounting near {tribe.QuestGiverNpc}...", $"Desmontando perto de {tribe.QuestGiverNpc}...");
+                nextActionUtc = now.AddMilliseconds(700);
+                return;
+            }
+
+            interactAttemptsWithoutNewQuest = 0;
+            lastAcceptedCountBeforeInteract = GetActiveAlliedSocietyQuests().Count;
+            EnterPhase(RunnerPhase.AcceptingQuests);
+            nextActionUtc = now.AddMilliseconds(400);
             return;
         }
 
-        if (!moveIssuedForCurrentTribe || !ipc.IsVnavMoving())
+        if ((now - phaseEnteredUtc).TotalSeconds > 45)
         {
-            ipc.MoveTo(targetPos, fly: true);
-            moveIssuedForCurrentTribe = true;
+            ipc.StopMovement();
+            // Fallback: if we already have active quests, run them; otherwise try interacting anyway
+            EnterPhase(GetActiveAlliedSocietyQuests().Count > 0 ? RunnerPhase.RunningQuests : RunnerPhase.AcceptingQuests);
+            return;
+        }
+
+        if (ipc.HasVnavmesh && ipc.IsVnavReady())
+        {
+            if (!moveIssuedForCurrentTribe || !ipc.IsVnavMoving())
+            {
+                var shouldFly = dist > 16f;
+                ipc.MoveTo(targetPos, fly: shouldFly);
+                moveIssuedForCurrentTribe = true;
+            }
         }
 
         SetStatus(
@@ -301,16 +395,151 @@ public sealed class AlliedSocietyRunner : IDisposable
         nextActionUtc = now.AddMilliseconds(500);
     }
 
-    private void TickRunningQuests(AlliedSocietyDef tribe, DateTime now)
+    // ── PHASE 4: Interact with NPC & Auto-Accept Available Daily Quests ──
+    private void TickAcceptingQuests(AlliedSocietyDef tribe, DateTime now)
     {
-        // Kick off Questionable / QuestFlow on entry
-        if (!sawRunnerActiveForCurrentTribe && (now - phaseEnteredUtc).TotalSeconds < 2.0)
+        var activeQuests = GetActiveAlliedSocietyQuests();
+
+        // 1. Handle JournalAccept (click Accept!)
+        if (TryGetReadyAddon("JournalAccept", out var journalAccept))
         {
-            ipc.StartQuestRunner(config.QuestRunnerCommand);
-            SetStatus($"Starting {tribe.NameEn} dailies via Questionable...", $"Iniciando dailies de {tribe.NamePt} via Questionable...");
-            nextActionUtc = now.AddSeconds(2);
+            FireCallbackInt(journalAccept, 3);
+            SetStatus($"Accepting {tribe.NameEn} daily quest...", $"Aceitando quest diária de {tribe.NamePt}...");
+            nextActionUtc = now.AddMilliseconds(750);
             return;
         }
+
+        // 2. Handle SelectYesno confirmation if prompted
+        if (TryGetReadyAddon("SelectYesno", out var yesNo))
+        {
+            FireCallbackInt(yesNo, 0);
+            nextActionUtc = now.AddMilliseconds(600);
+            return;
+        }
+
+        // 3. Handle Talk dialogue (works even if TextAdvance is off)
+        if (TryGetReadyAddon("Talk", out var talk))
+        {
+            talk->FireCallback(0, null, true);
+            nextActionUtc = now.AddMilliseconds(350);
+            return;
+        }
+
+        // 4. Handle SelectIconString menu on Quest Giver NPC
+        if (TryGetReadyAddon("SelectIconString", out var rawIconStr))
+        {
+            var iconStr = (AddonSelectIconString*)rawIconStr;
+            var entryCount = iconStr->PopupMenu.PopupMenu.EntryCount;
+            var matchedIdx = -1;
+            var matchedName = string.Empty;
+
+            for (var i = 0; i < entryCount; i++)
+            {
+                var namePtr = iconStr->PopupMenu.PopupMenu.EntryNames[i];
+                if (namePtr.Value == null) continue;
+                var text = MemoryHelper.ReadSeStringNullTerminated((nint)namePtr.Value).TextValue.Trim();
+                if (string.IsNullOrEmpty(text)) continue;
+
+                // Match against cached Lumina Allied Society quest names (skip already accepted!)
+                if (AlliedQuestIdByName.TryGetValue(text, out var qId) && !activeQuests.Contains(qId))
+                {
+                    matchedIdx = i;
+                    matchedName = text;
+                    break;
+                }
+            }
+
+            if (matchedIdx >= 0)
+            {
+                FireCallbackInt(rawIconStr, matchedIdx);
+                SetStatus($"Selecting daily: {matchedName}", $"Selecionando diária: {matchedName}");
+                nextActionUtc = now.AddMilliseconds(750);
+                return;
+            }
+
+            // No unaccepted Allied Society quests in menu -> close menu!
+            FireCallbackInt(rawIconStr, -1);
+            noMoreQuestsAtNpc = true;
+            nextActionUtc = now.AddMilliseconds(600);
+            TransitionAfterAccepting(tribe);
+            return;
+        }
+
+        // Wait if still inside an NPC quest event / cutscene
+        if (Plugin.Condition[ConditionFlag.OccupiedInQuestEvent]
+            || Plugin.Condition[ConditionFlag.OccupiedInCutSceneEvent]
+            || Plugin.Condition[ConditionFlag.WatchingCutscene])
+        {
+            nextActionUtc = now.AddMilliseconds(400);
+            return;
+        }
+
+        // Check if we already accepted 3+ dailies or ran out of allowances
+        if (activeQuests.Count >= 3 || GetRemainingAllowances() == 0)
+        {
+            TransitionAfterAccepting(tribe);
+            return;
+        }
+
+        // Track whether the previous NPC interaction actually yielded a new quest
+        if (activeQuests.Count > lastAcceptedCountBeforeInteract)
+        {
+            lastAcceptedCountBeforeInteract = activeQuests.Count;
+            interactAttemptsWithoutNewQuest = 0;
+        }
+        else if (interactAttemptsWithoutNewQuest >= 2 || (now - phaseEnteredUtc).TotalSeconds > 35)
+        {
+            noMoreQuestsAtNpc = true;
+            TransitionAfterAccepting(tribe);
+            return;
+        }
+
+        // Interact with the Quest Giver NPC to pick up the next daily
+        var npc = FindQuestGiverNpc(tribe.QuestGiverNpc);
+        if (npc == null)
+        {
+            noMoreQuestsAtNpc = true;
+            TransitionAfterAccepting(tribe);
+            return;
+        }
+
+        var ts = TargetSystem.Instance();
+        if (ts != null)
+        {
+            ts->InteractWithObject((GameObject*)npc.Address);
+            interactAttemptsWithoutNewQuest++;
+            SetStatus(
+                $"Talking to {tribe.QuestGiverNpc} ({activeQuests.Count}/3 accepted)...",
+                $"Falando com {tribe.QuestGiverNpc} ({activeQuests.Count}/3 aceitas)...");
+        }
+
+        nextActionUtc = now.AddMilliseconds(1000);
+    }
+
+    private void TransitionAfterAccepting(AlliedSocietyDef tribe)
+    {
+        var activeQuests = GetActiveAlliedSocietyQuests();
+        if (activeQuests.Count > 0)
+        {
+            currentStartedQuestId = 0;
+            currentQuestRetries = 0;
+            runnerIdleSinceUtc = DateTime.MinValue;
+            EnterPhase(RunnerPhase.RunningQuests);
+        }
+        else
+        {
+            CompletedTribesCount++;
+            Plugin.ChatGui.Print($"[FrenzyTweaks] {tribe.NameEn}: no dailies available today ({CompletedTribesCount}/{queue.Count}).");
+            AdvanceToNextTribe();
+        }
+    }
+
+    // ── PHASE 5: Feed Each Accepted Quest to Questionable via StartSingleQuest IPC ──
+    private void TickRunningQuests(AlliedSocietyDef tribe, DateTime now)
+    {
+        var activeQuests = GetActiveAlliedSocietyQuests()
+            .Where(q => !failedQuestIds.Contains(q))
+            .ToList();
 
         var qstRunning = ipc.IsQuestionableRunning();
         var busyInGame = Plugin.Condition[ConditionFlag.InCombat]
@@ -324,24 +553,65 @@ public sealed class AlliedSocietyRunner : IDisposable
 
         if (qstRunning || busyInGame)
         {
-            if (qstRunning) sawRunnerActiveForCurrentTribe = true;
             runnerIdleSinceUtc = DateTime.MinValue;
             var curQ = ipc.GetQuestionableCurrentQuest();
-            var qTag = string.IsNullOrWhiteSpace(curQ) ? string.Empty : $" [{curQ}]";
+            var label = !string.IsNullOrWhiteSpace(curQ)
+                ? curQ
+                : (currentStartedQuestId != 0 && AlliedQuestNameById.TryGetValue(currentStartedQuestId, out var qn) ? qn : string.Empty);
+            var tag = string.IsNullOrWhiteSpace(label) ? string.Empty : $" [{label}]";
             SetStatus(
-                $"Running {tribe.NameEn} dailies{qTag}...",
-                $"Fazendo dailies de {tribe.NamePt}{qTag}...");
+                $"Running {tribe.NameEn} ({activeQuests.Count} left){tag}...",
+                $"Fazendo {tribe.NamePt} ({activeQuests.Count} restantes){tag}...");
             nextActionUtc = now.AddMilliseconds(800);
             return;
         }
 
-        // Runner is idle — wait for IdleConfirmSeconds before assuming this tribe is finished for today
+        // Questionable is idle and player is free!
+        if (activeQuests.Count == 0)
+        {
+            // All accepted quests were turned in!
+            if (!noMoreQuestsAtNpc && GetRemainingAllowances() > 0)
+            {
+                // Re-check NPC once in case we had partial quests or ranked up
+                moveIssuedForCurrentTribe = false;
+                EnterPhase(RunnerPhase.ApproachingNpc);
+                return;
+            }
+
+            CompletedTribesCount++;
+            Plugin.ChatGui.Print($"[FrenzyTweaks] Finished {tribe.NameEn} ({CompletedTribesCount}/{queue.Count})!");
+            AdvanceToNextTribe();
+            return;
+        }
+
+        // Start the next accepted daily quest via Questionable.StartSingleQuest IPC
+        var nextQuestId = activeQuests[0];
+        var nextQuestName = AlliedQuestNameById.TryGetValue(nextQuestId, out var name) ? name : $"#{nextQuestId}";
+
+        if (nextQuestId != currentStartedQuestId)
+        {
+            currentStartedQuestId = nextQuestId;
+            currentQuestRetries = 0;
+            runnerIdleSinceUtc = DateTime.MinValue;
+
+            if (ipc.StartSingleQuest(nextQuestId))
+            {
+                SetStatus($"Starting {nextQuestName} via Questionable...", $"Iniciando {nextQuestName} via Questionable...");
+                nextActionUtc = now.AddSeconds(2.5);
+                return;
+            }
+
+            failedQuestIds.Add(nextQuestId);
+            Plugin.ChatGui.PrintError($"[FrenzyTweaks] Questionable does not support or failed to start '{nextQuestName}' (#{nextQuestId}). Skipping.");
+            nextActionUtc = now.AddMilliseconds(500);
+            return;
+        }
+
+        // Same quest is still in journal and Questionable went idle -> confirm after IdleConfirmSeconds
         if (runnerIdleSinceUtc == DateTime.MinValue)
         {
             runnerIdleSinceUtc = now;
-            SetStatus(
-                $"Checking if {tribe.NameEn} has more quests...",
-                $"Verificando se {tribe.NamePt} tem mais quests...");
+            SetStatus($"Waiting on {nextQuestName}...", $"Aguardando {nextQuestName}...");
             nextActionUtc = now.AddMilliseconds(500);
             return;
         }
@@ -350,31 +620,92 @@ public sealed class AlliedSocietyRunner : IDisposable
         var confirmSec = Math.Clamp(config.IdleConfirmSeconds, 3, 20);
         if (idleElapsed >= confirmSec)
         {
-            CompletedTribesCount++;
-            Plugin.ChatGui.Print($"[FrenzyTweaks] Finished {tribe.NameEn} ({CompletedTribesCount}/{queue.Count}).");
-            AdvanceToNextTribe();
-            return;
+            if (currentQuestRetries < 1)
+            {
+                currentQuestRetries++;
+                runnerIdleSinceUtc = DateTime.MinValue;
+                if (ipc.StartSingleQuest(nextQuestId))
+                {
+                    SetStatus($"Retrying {nextQuestName}...", $"Retentando {nextQuestName}...");
+                    nextActionUtc = now.AddSeconds(2.5);
+                    return;
+                }
+            }
+
+            failedQuestIds.Add(nextQuestId);
+            Plugin.ChatGui.PrintError($"[FrenzyTweaks] '{nextQuestName}' (#{nextQuestId}) stalled in Questionable — skipping to next.");
+            currentStartedQuestId = 0;
+            runnerIdleSinceUtc = DateTime.MinValue;
         }
 
         nextActionUtc = now.AddMilliseconds(500);
     }
 
-    public static unsafe int CountActiveDailyQuests()
+    // ── Game Memory & Addon Helpers ──
+
+    private static IGameObject? FindQuestGiverNpc(string npcName)
+    {
+        foreach (var obj in Plugin.ObjectTable)
+        {
+            if (obj == null) continue;
+            if (string.Equals(obj.Name.TextValue, npcName, StringComparison.OrdinalIgnoreCase))
+                return obj;
+        }
+        return null;
+    }
+
+    private static bool TryGetReadyAddon(string name, out AtkUnitBase* addon)
+    {
+        addon = null;
+        var ptr = Plugin.GameGui.GetAddonByName(name, 1);
+        if (ptr.Address == nint.Zero) return false;
+        var raw = (AtkUnitBase*)ptr.Address;
+        if (raw == null || !raw->IsVisible || !raw->IsReady) return false;
+        addon = raw;
+        return true;
+    }
+
+    private static void FireCallbackInt(AtkUnitBase* addon, int value)
+    {
+        var vals = stackalloc AtkValue[1];
+        vals[0].Type = AtkValueType.Int;
+        vals[0].Int = value;
+        addon->FireCallback(1, vals, true);
+    }
+
+    public static List<ushort> GetActiveAlliedSocietyQuests()
+    {
+        EnsureQuestCache();
+        var list = new List<ushort>();
+        try
+        {
+            var qm = QuestManager.Instance();
+            if (qm == null) return list;
+
+            for (var i = 0; i < qm->NormalQuests.Length; i++)
+            {
+                var qId = qm->NormalQuests[i].QuestId;
+                if (qId != 0 && AlliedQuestIds.Contains(qId))
+                    list.Add(qId);
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    public static int CountActiveDailyQuests() => GetActiveAlliedSocietyQuests().Count;
+
+    public static int GetRemainingAllowances()
     {
         try
         {
             var qm = QuestManager.Instance();
-            if (qm == null) return 0;
-            var count = 0;
-            for (var i = 0; i < qm->DailyQuests.Length; i++)
-            {
-                if (qm->DailyQuests[i].QuestId != 0) count++;
-            }
-            return count;
+            if (qm == null) return -1;
+            return (int)qm->GetBeastTribeAllowance();
         }
         catch
         {
-            return 0;
+            return -1;
         }
     }
 

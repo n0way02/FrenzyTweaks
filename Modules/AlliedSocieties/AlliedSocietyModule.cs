@@ -123,6 +123,8 @@ public sealed class AlliedSocietyModule : ITweakModule
         DrawDepPill("Lifestream", ipc.HasLifestream, required: true);
         ImGui.SameLine();
         DrawDepPill("TextAdvance", ipc.HasTextAdvance, required: false);
+        ImGui.SameLine();
+        DrawDepPill("Artisan", ipc.HasArtisan, required: false);
 
         ImGui.EndChild();
         ImGui.PopStyleColor();
@@ -138,15 +140,17 @@ public sealed class AlliedSocietyModule : ITweakModule
     {
         var selectedCount = AlliedSocietyCatalog.All.Count(t => config.EnabledTribes.TryGetValue(t.Id, out var en) && en);
         var activeDailies = AlliedSocietyRunner.CountActiveDailyQuests();
+        var allowances = AlliedSocietyRunner.GetRemainingAllowances();
+        var allowStr = allowances >= 0 ? $"  |  {T("Permissões", "Allowances")}: {allowances}/12" : string.Empty;
 
         ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.12f, 0.09f, 0.22f, 0.85f));
-        ImGui.BeginChild("###ASStatus", new Vector2(-1, 42), true);
+        ImGui.BeginChild("###ASStatus", new Vector2(-1, 42), true, ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         ImGui.TextColored(runner.IsRunning ? ColGreen : ColGold,
             runner.IsRunning
                 ? $"● {T("RODANDO", "RUNNING")} ({runner.CompletedTribesCount}/{runner.TotalQueuedTribes})"
                 : $"○ {T("PRONTO", "READY")} ({selectedCount} {T("tribos marcadas", "tribes selected")})");
         ImGui.SameLine();
-        ImGui.TextDisabled($"|  {T(runner.StatusPt, runner.StatusEn)}  |  {T("Quests ativas", "Active dailies")}: {activeDailies}");
+        ImGui.TextDisabled($"|  {T(runner.StatusPt, runner.StatusEn)}  |  {T("Quests ativas", "Active")}: {activeDailies}{allowStr}");
         ImGui.EndChild();
         ImGui.PopStyleColor();
 
