@@ -4,6 +4,9 @@ using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using FrenzyTweaks.Modules;
 
@@ -11,16 +14,11 @@ namespace FrenzyTweaks.Windows;
 
 public sealed class MainWindow : Window, IDisposable
 {
-    private static readonly Vector4 ColGold = new(0.98f, 0.85f, 0.25f, 1.0f);
-    private static readonly Vector4 ColPurpleAccent = new(0.55f, 0.28f, 0.95f, 1.0f);
-    private static readonly Vector4 ColGreen = new(0.25f, 0.95f, 0.50f, 1.0f);
-    private static readonly Vector4 ColSidebarBg = new(0.09f, 0.06f, 0.16f, 0.92f);
-
     private readonly IReadOnlyList<ITweakModule> modules;
     private readonly Configuration config;
 
     public MainWindow(IReadOnlyList<ITweakModule> modules, Configuration config)
-        : base("FrenzyTweaks###FrenzyTweaksMain", ImGuiWindowFlags.None)
+        : base("FrenzyTweaks — All-in-One QoL Suite###FrenzyTweaksMain", ImGuiWindowFlags.NoScrollbar)
     {
         this.modules = modules;
         this.config = config;
@@ -28,9 +26,9 @@ public sealed class MainWindow : Window, IDisposable
         SizeConstraints = new WindowSizeConstraints
         {
             MinimumSize = new Vector2(360, 150),
-            MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
+            MaximumSize = new Vector2(1600, 1100),
         };
-        Size = new Vector2(700, 560);
+        Size = new Vector2(880, 620);
         SizeCondition = ImGuiCond.FirstUseEver;
     }
 
@@ -42,138 +40,244 @@ public sealed class MainWindow : Window, IDisposable
             ?? modules[0];
     }
 
+    public override void PreDraw()
+    {
+        var activeModule = GetSelectedModule();
+        var isCompact = config.CompactMode && activeModule.SupportsMiniHud;
+
+        SizeConstraints = new WindowSizeConstraints
+        {
+            MinimumSize = isCompact ? new Vector2(340, 140) : new Vector2(720, 480),
+            MaximumSize = new Vector2(1600, 1100),
+        };
+
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, SidebarTab.WindowBg);
+        ImGui.PushStyleColor(ImGuiCol.TitleBg, new Vector4(0.24f, 0.04f, 0.48f, 1.00f));
+        ImGui.PushStyleColor(ImGuiCol.TitleBgActive, Theme.PurpleMain);
+        ImGui.PushStyleColor(ImGuiCol.TitleBgCollapsed, new Vector4(0.24f, 0.04f, 0.48f, 0.92f));
+    }
+
+    public override void PostDraw()
+    {
+        ImGui.PopStyleColor(4);
+        ImGui.PopStyleVar(1);
+    }
+
     public override void Draw()
     {
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(14, 12));
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(8, 8));
-        ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 6f);
-        ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 8f);
+        var pushedColors = Theme.PushTheme();
+        var pushedVars = Theme.PushStyleVars();
 
         try
         {
+            var scale = ImGuiHelpers.GlobalScale;
             var activeModule = GetSelectedModule();
-            DrawHeader(activeModule);
+            var avail = ImGui.GetContentRegionAvail();
+            var topBarH = 46f * scale;
+
+            // 1. TOP BRAND BAR (PetFrenzy-inspired)
+            DrawTopBar(activeModule, avail.X, topBarH);
+
+            var bodyH = MathF.Max(80f, avail.Y - topBarH);
 
             if (config.CompactMode && activeModule.SupportsMiniHud)
             {
-                activeModule.DrawMiniHud();
+                using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 10f) * scale))
+                using (ImRaii.Child("##ft_compact_body", new Vector2(avail.X, bodyH), border: false,
+                    flags: ImGuiWindowFlags.AlwaysUseWindowPadding | ImGuiWindowFlags.NoScrollbar))
+                {
+                    activeModule.DrawMiniHud();
+                }
             }
             else
             {
-                DrawModularLayout(activeModule);
+                DrawModularLayout(activeModule, avail.X, bodyH);
             }
         }
         finally
         {
-            ImGui.PopStyleVar(4);
+            ImGui.PopStyleVar(pushedVars);
+            ImGui.PopStyleColor(pushedColors);
         }
     }
 
-    private void DrawHeader(ITweakModule activeModule)
+    private void DrawTopBar(ITweakModule activeModule, float totalWidth, float height)
     {
-        ImGui.BeginGroup();
-        ImGui.TextColored(ColGold, "★ FRENZYTWEAKS");
-        ImGui.SameLine();
-        ImGui.TextDisabled($"v{Plugin.CurrentVersion}");
-        ImGui.EndGroup();
+        var scale = ImGuiHelpers.GlobalScale;
+        var origin = ImGui.GetCursorScreenPos();
+        var end = origin + new Vector2(totalWidth, height);
+        var dl = ImGui.GetWindowDrawList();
 
-        ImGui.SameLine();
-        var availWidth = ImGui.GetContentRegionAvail().X;
-        var kofiW = 92f;
-        var langW = 62f;
-        var miniW = activeModule.SupportsMiniHud ? 78f : 0f;
-        var totalRight = kofiW + langW + miniW + (miniW > 0 ? 12f : 6f);
-        if (availWidth > totalRight)
-            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + (availWidth - totalRight));
+        dl.AddRectFilled(origin, end, Theme.ColU32(SidebarTab.TopBarBg));
+        dl.AddLine(new Vector2(origin.X, end.Y - 1f), new Vector2(end.X, end.Y - 1f), Theme.ColU32(SidebarTab.Hairline), 1f);
+
+        var padX = 16f * scale;
+        var midY = origin.Y + height * 0.5f;
+        var textH = ImGui.GetTextLineHeight();
+
+        // Brand title: FRENZY (white) + TWEAKS (electric yellow) + version + active count
+        ImGui.SetCursorScreenPos(new Vector2(origin.X + padX, midY - textH * 0.5f));
+        ImGui.TextColored(Theme.TextWhite, "FRENZY");
+        ImGui.SameLine(0, 0);
+        ImGui.TextColored(Theme.YellowMain, "TWEAKS");
+        ImGui.SameLine(0, 8f * scale);
+        ImGui.TextColored(Theme.TextMuted, $"v{Plugin.CurrentVersion}");
+
+        if (!config.CompactMode)
+        {
+            var activeCount = modules.Count(m => m.IsActive);
+            ImGui.SameLine(0, 8f * scale);
+            ImGui.TextColored(Theme.TextMuted, "•");
+            ImGui.SameLine(0, 8f * scale);
+            if (activeCount > 0)
+            {
+                ImGui.TextColored(Theme.GreenAccent,
+                    T($"{activeCount} ativo{(activeCount > 1 ? "s" : "")}", $"{activeCount} active"));
+            }
+            else
+            {
+                ImGui.TextColored(Theme.TextMuted, T("Nenhum módulo ativo", "All modules idle"));
+            }
+        }
+
+        // Right-aligned controls: Mini HUD + EN/PT + Ko-fi
+        var btnH = ImGui.GetFrameHeight();
+        var kofiW = 94f * scale;
+        var langW = 64f * scale;
+        var miniW = activeModule.SupportsMiniHud ? 82f * scale : 0f;
+        var gap = 8f * scale;
+        var totalRight = kofiW + langW + gap + (miniW > 0 ? miniW + gap : 0f);
+        var rightStartX = MathF.Max(origin.X + 200f * scale, end.X - padX - totalRight);
+
+        ImGui.SetCursorScreenPos(new Vector2(rightStartX, midY - btnH * 0.5f));
 
         if (activeModule.SupportsMiniHud)
         {
             var isCompact = config.CompactMode;
-            ImGui.PushStyleColor(ImGuiCol.Button, isCompact ? ColPurpleAccent : new Vector4(0.22f, 0.18f, 0.34f, 0.85f));
-            if (ImGui.Button(isCompact ? T("Expandir", "Expand") : "Mini HUD", new Vector2(miniW, 24)))
+            ImGui.PushStyleColor(ImGuiCol.Button, isCompact ? Theme.PurpleMain : Theme.BgSurface);
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, Theme.PurpleBright);
+            if (ImGui.Button(isCompact ? T("Expandir", "Expand") : "Mini HUD", new Vector2(miniW, btnH)))
             {
                 config.CompactMode = !config.CompactMode;
                 config.Save();
             }
-            ImGui.PopStyleColor();
-            ImGui.SameLine();
+            ImGui.PopStyleColor(2);
+            ImGui.SameLine(0, gap);
         }
 
         var isEn = config.Language == "en";
-        if (ImGui.Button(isEn ? "EN / PT" : "PT / EN", new Vector2(langW, 24)))
+        if (ImGui.Button(isEn ? "EN / PT" : "PT / EN", new Vector2(langW, btnH)))
         {
             config.Language = isEn ? "pt" : "en";
             config.Save();
         }
 
-        ImGui.SameLine();
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.95f, 0.32f, 0.38f, 0.88f));
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1.0f, 0.44f, 0.48f, 1.0f));
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.80f, 0.22f, 0.28f, 1.0f));
-        if (ImGui.Button("♥ Ko-fi", new Vector2(kofiW, 24)))
+        ImGui.SameLine(0, gap);
+        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.95f, 0.32f, 0.38f, 0.92f));
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1.00f, 0.44f, 0.49f, 1.00f));
+        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.80f, 0.22f, 0.28f, 1.00f));
+        if (ImGui.Button(T("♥ Apoiar", "♥ Ko-fi"), new Vector2(kofiW, btnH)))
         {
             try { Process.Start(new ProcessStartInfo("https://ko-fi.com/n0way02") { UseShellExecute = true }); }
             catch { }
         }
         ImGui.PopStyleColor(3);
-
-        ImGui.Separator();
-        ImGui.Spacing();
-    }
-
-    private void DrawModularLayout(ITweakModule activeModule)
-    {
-        var sidebarWidth = 185f;
-
-        // Left: Categorized Module Sidebar
-        ImGui.PushStyleColor(ImGuiCol.ChildBg, ColSidebarBg);
-        ImGui.BeginChild("###FTModuleSidebar", new Vector2(sidebarWidth, -1), true);
-        ImGui.PopStyleColor();
-
-        ImGui.TextColored(ColGold, T("MÓDULOS", "MODULES"));
-        ImGui.Separator();
-        ImGui.Spacing();
-
-        var grouped = modules.GroupBy(m => config.Language == "en" ? m.CategoryEn : m.CategoryPt);
-        foreach (var group in grouped)
+        if (ImGui.IsItemHovered())
         {
-            ImGui.TextDisabled(group.Key.ToUpperInvariant());
-            foreach (var mod in group)
-            {
-                var selected = mod.Id == activeModule.Id;
-                var label = config.Language == "en" ? mod.NameEn : mod.NamePt;
-                var dot = mod.IsActive ? "● " : "○ ";
-
-                if (selected)
-                    ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.45f, 0.22f, 0.85f, 0.92f));
-                else
-                    ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.12f, 0.26f, 0.65f));
-
-                ImGui.PushStyleColor(ImGuiCol.Text, mod.IsActive ? ColGreen : new Vector4(0.92f, 0.90f, 0.98f, 1f));
-                if (ImGui.Button($"{dot}{label}##mod_{mod.Id}", new Vector2(-1, 30)))
-                {
-                    config.SelectedModuleId = mod.Id;
-                    config.Save();
-                }
-                ImGui.PopStyleColor(2);
-            }
-            ImGui.Spacing();
+            ImGui.SetTooltip("Support me on Ko-fi\nhttps://ko-fi.com/n0way02");
+            if (ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                ImGui.SetClipboardText("https://ko-fi.com/n0way02");
         }
 
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.TextWrapped(T("Mais tweaks e utilidades em breve!", "More QoL tweaks coming soon!"));
-        ImGui.EndChild();
+        ImGui.SetCursorScreenPos(new Vector2(origin.X, end.Y));
+    }
 
-        ImGui.SameLine();
+    private void DrawModularLayout(ITweakModule activeModule, float totalWidth, float bodyH)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var sidebarW = 204f * scale;
+        var contentW = MathF.Max(320f * scale, totalWidth - sidebarW);
 
-        // Right: Active Module Content Panel
-        ImGui.BeginChild("###FTModuleContent", new Vector2(-1, -1), false);
-        ImGui.TextColored(ColGold, config.Language == "en" ? activeModule.NameEn : activeModule.NamePt);
-        ImGui.TextDisabled(config.Language == "en" ? activeModule.SummaryEn : activeModule.SummaryPt);
-        ImGui.Spacing();
-        activeModule.DrawSettings();
-        ImGui.EndChild();
+        // 2. LEFT SIDEBAR (dot-grid + grouped vertical nav with FontAwesome icons)
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(10f, 12f) * scale))
+        using (ImRaii.Child("##ft_sidebar", new Vector2(sidebarW, bodyH), border: false,
+            flags: ImGuiWindowFlags.AlwaysUseWindowPadding | ImGuiWindowFlags.NoScrollbar))
+        {
+            var dl = ImGui.GetWindowDrawList();
+            var pMin = ImGui.GetWindowPos();
+            var pMax = pMin + ImGui.GetWindowSize();
+            dl.AddRectFilled(pMin, pMax, Theme.ColU32(SidebarTab.SidebarBg));
+            SidebarTab.DrawAmbientDotGrid(dl, pMin, pMax);
+            dl.AddLine(new Vector2(pMax.X - 1f, pMin.Y), new Vector2(pMax.X - 1f, pMax.Y), Theme.ColU32(SidebarTab.Hairline), 1f);
+
+            var grouped = modules.GroupBy(m => config.Language == "en" ? m.CategoryEn : m.CategoryPt);
+            foreach (var group in grouped)
+            {
+                SidebarTab.DrawSectionHeader(group.Key.ToUpperInvariant());
+                foreach (var mod in group)
+                {
+                    var selected = mod.Id == activeModule.Id;
+                    var label = config.Language == "en" ? mod.NameEn : mod.NamePt;
+                    if (SidebarTab.Draw(label, mod.Icon, selected, mod.IsActive))
+                    {
+                        config.SelectedModuleId = mod.Id;
+                        config.Save();
+                    }
+                }
+            }
+
+            // Bottom subtle footer inside sidebar
+            var footerY = pMax.Y - 40f * scale;
+            if (ImGui.GetCursorScreenPos().Y < footerY - 10f * scale)
+            {
+                ImGui.SetCursorScreenPos(new Vector2(pMin.X + 12f * scale, footerY));
+                dl.AddLine(new Vector2(pMin.X + 12f * scale, footerY - 8f * scale), new Vector2(pMax.X - 12f * scale, footerY - 8f * scale), Theme.ColU32(SidebarTab.Hairline), 1f);
+                ImGui.PushTextWrapPos(pMax.X - 12f * scale);
+                ImGui.TextColored(new Vector4(0.55f, 0.50f, 0.68f, 1f), T("Mais módulos em breve!", "More tweaks coming soon!"));
+                ImGui.PopTextWrapPos();
+            }
+        }
+
+        ImGui.SameLine(0, 0);
+
+        // 3. RIGHT CONTENT AREA
+        // Push generous outer padding ONLY for ##ft_content, then immediately restore compact card padding inside
+        // so nested child cards inside modules never inherit oversized outer padding!
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(20f, 14f) * scale))
+        using (ImRaii.Child("##ft_content", new Vector2(contentW, bodyH), border: false,
+            flags: ImGuiWindowFlags.AlwaysUseWindowPadding))
+        {
+            using var innerCardPadding = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(12f, 9f) * scale);
+
+            DrawPageHeader(activeModule);
+            activeModule.DrawSettings();
+        }
+    }
+
+    private void DrawPageHeader(ITweakModule mod)
+    {
+        var title = config.Language == "en" ? mod.NameEn : mod.NamePt;
+        var subtitle = config.Language == "en" ? mod.SummaryEn : mod.SummaryPt;
+
+        ImGui.SetWindowFontScale(1.18f);
+        ImGui.TextColored(Theme.TextWhite, title);
+        ImGui.SetWindowFontScale(1.0f);
+
+        if (mod.IsActive)
+        {
+            ImGui.SameLine(0, 10f * ImGuiHelpers.GlobalScale);
+            ImGui.TextColored(Theme.GreenAccent, T("● ATIVO", "● ACTIVE"));
+        }
+
+        ImGui.TextColored(Theme.TextMuted, subtitle);
+
+        var dl = ImGui.GetWindowDrawList();
+        var lineY = ImGui.GetCursorScreenPos().Y + 4f;
+        var minX = ImGui.GetCursorScreenPos().X;
+        var maxX = minX + ImGui.GetContentRegionAvail().X;
+        dl.AddLine(new Vector2(minX, lineY), new Vector2(maxX, lineY), Theme.ColU32(SidebarTab.Hairline), 1f);
+        ImGui.Dummy(new Vector2(0f, 10f));
     }
 
     public void Dispose() { }

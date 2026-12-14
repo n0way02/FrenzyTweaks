@@ -1,4 +1,5 @@
 using System;
+using Dalamud.Interface;
 
 namespace FrenzyTweaks.Modules;
 
@@ -10,6 +11,7 @@ namespace FrenzyTweaks.Modules;
 public interface ITweakModule : IDisposable
 {
     string Id { get; }
+    FontAwesomeIcon Icon { get; }
     string CategoryEn { get; }
     string CategoryPt { get; }
     string NameEn { get; }

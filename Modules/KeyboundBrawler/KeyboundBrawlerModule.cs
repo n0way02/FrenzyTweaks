@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
 
 namespace FrenzyTweaks.Modules.KeyboundBrawler;
 
@@ -13,6 +14,7 @@ public sealed class KeyboundBrawlerModule : ITweakModule
     public AutoQueueService AutoQueue { get; }
 
     public string Id => "keybound_brawler";
+    public FontAwesomeIcon Icon => FontAwesomeIcon.Keyboard;
     public string CategoryEn => "Gold Saucer";
     public string CategoryPt => "Gold Saucer";
     public string NameEn => "Keybound Brawler";

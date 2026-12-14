@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Dalamud.Configuration;
 
 namespace FrenzyTweaks;
@@ -6,7 +7,7 @@ namespace FrenzyTweaks;
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
 
     /// <summary>UI language: "en" (default) or "pt".</summary>
     public string Language { get; set; } = "en";
@@ -20,10 +21,53 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Module 1: Gold Saucer — Keybound Brawler settings.</summary>
     public KeyboundBrawlerConfig KeyboundBrawler { get; set; } = new();
 
+    /// <summary>Module 2: Dailies — Allied Societies (Beast Tribes) settings.</summary>
+    public AlliedSocietiesConfig AlliedSocieties { get; set; } = new();
+
+    /// <summary>Module 3: Performance — RAM & Multi-Box Optimizer settings.</summary>
+    public MemoryOptimizerConfig MemoryOptimizer { get; set; } = new();
+
     public void Save()
     {
         Plugin.PluginInterface.SavePluginConfig(this);
     }
+}
+
+[Serializable]
+public sealed class AlliedSocietiesConfig
+{
+    /// <summary>Per-tribe enabled flag keyed by tribe ID (e.g. "pelupelu").</summary>
+    public Dictionary<string, bool> EnabledTribes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Per-tribe 1-based Gearset index (0 = keep current job).</summary>
+    public Dictionary<string, int> TribeGearsets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Automatically enable TextAdvance while running dailies (if installed).</summary>
+    public bool AutoEnableTextAdvance { get; set; } = true;
+
+    /// <summary>Wait time (seconds) after Questionable stops before assuming tribe has no more quests today.</summary>
+    public int IdleConfirmSeconds { get; set; } = 6;
+
+    /// <summary>Preferred quest runner command prefix ("/qst" for Questionable/QuestFlow).</summary>
+    public string QuestRunnerCommand { get; set; } = "/qst";
+}
+
+[Serializable]
+public sealed class MemoryOptimizerConfig
+{
+    public bool Enabled { get; set; } = false;
+    public bool TrimOnBackground { get; set; } = true;
+    public int BackgroundDelaySeconds { get; set; } = 3;
+    public bool AutoTrimPeriodic { get; set; } = true;
+    public int IntervalSeconds { get; set; } = 45;
+    public bool PeriodicOnlyWhenBackground { get; set; } = true;
+    public bool TrimOnZoneChange { get; set; } = true;
+    public bool SkipInCombat { get; set; } = true;
+    public int MinWorkingSetMb { get; set; } = 700;
+    public bool UseEmptyWorkingSet { get; set; } = true;
+    public bool CompactDotNetHeap { get; set; } = true;
+    public bool BackgroundCpuThrottle { get; set; } = false;
+    public int BackgroundSleepMs { get; set; } = 50;
 }
 
 [Serializable]
