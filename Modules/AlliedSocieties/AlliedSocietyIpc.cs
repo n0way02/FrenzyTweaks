@@ -29,6 +29,7 @@ public sealed class AlliedSocietyIpc
     private readonly ICallGateSubscriber<bool> vnavPathIsRunning;
     private readonly ICallGateSubscriber<bool> vnavPathfindInProgress;
     private readonly ICallGateSubscriber<Vector3, bool, bool> vnavMoveTo;
+    private readonly ICallGateSubscriber<Vector3, float, float, Vector3?> vnavNearestPoint;
     private readonly ICallGateSubscriber<object> vnavStop;
     private readonly ICallGateSubscriber<bool> lsIsBusy;
 
@@ -50,6 +51,7 @@ public sealed class AlliedSocietyIpc
         vnavPathIsRunning = pi.GetIpcSubscriber<bool>("vnavmesh.Path.IsRunning");
         vnavPathfindInProgress = pi.GetIpcSubscriber<bool>("vnavmesh.SimpleMove.PathfindInProgress");
         vnavMoveTo = pi.GetIpcSubscriber<Vector3, bool, bool>("vnavmesh.SimpleMove.PathfindAndMoveTo");
+        vnavNearestPoint = pi.GetIpcSubscriber<Vector3, float, float, Vector3?>("vnavmesh.Query.Mesh.NearestPoint");
         vnavStop = pi.GetIpcSubscriber<object>("vnavmesh.Path.Stop");
         lsIsBusy = pi.GetIpcSubscriber<bool>("Lifestream.IsBusy");
     }
@@ -186,6 +188,12 @@ public sealed class AlliedSocietyIpc
     {
         try { return vnavPathIsRunning.InvokeFunc() || vnavPathfindInProgress.InvokeFunc(); }
         catch { return false; }
+    }
+
+    public Vector3? NearestNavPoint(Vector3 pos, float halfExtentXZ = 6f, float halfExtentY = 6f)
+    {
+        try { return vnavNearestPoint.InvokeFunc(pos, halfExtentXZ, halfExtentY); }
+        catch { return null; }
     }
 
     public bool MoveTo(Vector3 dest, bool fly = true)

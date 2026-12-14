@@ -40,12 +40,13 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
     private readonly AlliedSocietiesConfig config;
     private readonly AlliedSocietyIpc ipc;
 
-    // Cached Lumina lookup of all Allied Society (Beast Tribe) quests in the client's language
+    // Cached Lumina lookup of all Allied Society (Beast Tribe) quests & exact NPC coordinates
     private static readonly object QuestCacheLock = new();
     private static bool questCacheBuilt;
     private static readonly HashSet<ushort> AlliedQuestIds = [];
     private static readonly Dictionary<ushort, string> AlliedQuestNameById = [];
     private static readonly Dictionary<string, ushort> AlliedQuestIdByName = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, (uint TerritoryId, Vector3 Pos)> ResolvedNpcByTribeId = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly List<AlliedSocietyDef> queue = [];
     private readonly HashSet<ushort> failedQuestIds = [];
@@ -56,6 +57,7 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
     private DateTime runnerIdleSinceUtc = DateTime.MinValue;
 
     private bool moveIssuedForCurrentTribe;
+    private int mountAttemptsForCurrentTribe;
     private bool teleportIssuedForCurrentTribe;
     private bool noMoreQuestsAtNpc;
     private int interactAttemptsWithoutNewQuest;
@@ -105,12 +107,66 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
                     questCacheBuilt = true;
                     Plugin.Log.Info($"[AlliedSocieties] Cached {AlliedQuestIds.Count} Allied Society quests from Lumina.");
                 }
+
+                // Resolve exact Quest Giver NPC coordinates & TerritoryId from Lumina ENpcResident + Level sheets
+                var residentSheet = Plugin.DataManager.GetExcelSheet<ENpcResident>();
+                var levelSheet = Plugin.DataManager.GetExcelSheet<Level>();
+                if (residentSheet != null && levelSheet != null)
+                {
+                    var npcNameToTribes = AlliedSocietyCatalog.All
+                        .GroupBy(t => t.QuestGiverNpc, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+                    var npcIdToTribes = new Dictionary<uint, List<AlliedSocietyDef>>();
+                    foreach (var r in residentSheet)
+                    {
+                        var singular = r.Singular.ExtractText().Trim();
+                        if (string.IsNullOrEmpty(singular)) continue;
+                        if (npcNameToTribes.TryGetValue(singular, out var matchingTribes))
+                            npcIdToTribes[r.RowId] = matchingTribes;
+                    }
+
+                    foreach (var lvl in levelSheet)
+                    {
+                        if (lvl.Type != 8) continue; // Type 8 = EventNpc
+                        if (!npcIdToTribes.TryGetValue(lvl.Object.RowId, out var matchingTribes)) continue;
+                        var terrId = lvl.Territory.RowId;
+                        if (terrId == 0) continue;
+                        var pos = new Vector3(lvl.X, lvl.Y, lvl.Z);
+
+                        foreach (var tribe in matchingTribes)
+                        {
+                            // Prefer exact catalog TerritoryId match if the NPC appears in multiple territories
+                            if (!ResolvedNpcByTribeId.TryGetValue(tribe.Id, out var existing)
+                                || (terrId == tribe.TerritoryId && existing.TerritoryId != tribe.TerritoryId))
+                            {
+                                ResolvedNpcByTribeId[tribe.Id] = (terrId, pos);
+                            }
+                        }
+                    }
+
+                    Plugin.Log.Info($"[AlliedSocieties] Resolved exact Lumina coordinates for {ResolvedNpcByTribeId.Count}/{AlliedSocietyCatalog.All.Count} tribe NPCs.");
+                }
             }
             catch (Exception ex)
             {
                 Plugin.Log.Warning(ex, "[AlliedSocieties] Failed to build Lumina Allied Society quest cache.");
             }
         }
+    }
+
+    private static uint GetResolvedTerritoryId(AlliedSocietyDef tribe)
+    {
+        return ResolvedNpcByTribeId.TryGetValue(tribe.Id, out var info) && info.TerritoryId != 0
+            ? info.TerritoryId
+            : tribe.TerritoryId;
+    }
+
+    private static Vector3 GetResolvedNpcPos(AlliedSocietyDef tribe)
+    {
+        return ResolvedNpcByTribeId.TryGetValue(tribe.Id, out var info)
+            ? info.Pos
+            : tribe.FallbackNpcPos;
     }
 
     public void Start()
@@ -224,6 +280,7 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
         }
 
         moveIssuedForCurrentTribe = false;
+        mountAttemptsForCurrentTribe = 0;
         teleportIssuedForCurrentTribe = false;
         noMoreQuestsAtNpc = false;
         interactAttemptsWithoutNewQuest = 0;
@@ -306,7 +363,8 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
             return;
         }
 
-        if (Plugin.ClientState.TerritoryType == tribe.TerritoryId)
+        var targetTerritory = GetResolvedTerritoryId(tribe);
+        if (Plugin.ClientState.TerritoryType == targetTerritory)
         {
             EnterPhase(RunnerPhase.ApproachingNpc);
             nextActionUtc = now.AddMilliseconds(900);
@@ -336,7 +394,7 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
         }
     }
 
-    // ── PHASE 3: Approach Tribe Quest Giver & Dismount ──
+    // ── PHASE 3: Approach Tribe Quest Giver (Auto-Mount + NavMesh + Dismount) ──
     private void TickApproachingNpc(AlliedSocietyDef tribe, DateTime now)
     {
         var player = Plugin.ObjectTable.LocalPlayer;
@@ -346,21 +404,28 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
             return;
         }
 
-        var npc = FindQuestGiverNpc(tribe.QuestGiverNpc);
-        var targetPos = npc != null ? npc.Position : tribe.FallbackNpcPos;
-        var dist = Vector3.Distance(player.Position, targetPos);
+        if (Plugin.Condition[ConditionFlag.BetweenAreas] || Plugin.Condition[ConditionFlag.BetweenAreas51])
+        {
+            nextActionUtc = now.AddMilliseconds(500);
+            return;
+        }
 
-        if (dist <= 4.2f && npc != null)
+        var npc = FindQuestGiverNpc(tribe.QuestGiverNpc);
+        var targetPos = npc != null ? npc.Position : GetResolvedNpcPos(tribe);
+        var dist = Vector3.Distance(player.Position, targetPos);
+        var isMounted = Plugin.Condition[ConditionFlag.Mounted];
+
+        // If we are close enough to the live NPC: dismount if needed, then enter AcceptingQuests
+        if (npc != null && dist <= (isMounted ? 6.0f : 4.2f))
         {
             ipc.StopMovement();
 
-            // Dismount if mounted so InteractWithObject never gets blocked in mid-air
-            if (Plugin.Condition[ConditionFlag.Mounted])
+            if (isMounted)
             {
                 var am = ActionManager.Instance();
                 if (am != null) am->UseAction(ActionType.GeneralAction, 23);
                 SetStatus($"Dismounting near {tribe.QuestGiverNpc}...", $"Desmontando perto de {tribe.QuestGiverNpc}...");
-                nextActionUtc = now.AddMilliseconds(700);
+                nextActionUtc = now.AddMilliseconds(800);
                 return;
             }
 
@@ -371,22 +436,63 @@ public sealed unsafe class AlliedSocietyRunner : IDisposable
             return;
         }
 
-        if ((now - phaseEnteredUtc).TotalSeconds > 45)
+        if ((now - phaseEnteredUtc).TotalSeconds > 60)
         {
             ipc.StopMovement();
-            // Fallback: if we already have active quests, run them; otherwise try interacting anyway
             EnterPhase(GetActiveAlliedSocietyQuests().Count > 0 ? RunnerPhase.RunningQuests : RunnerPhase.AcceptingQuests);
             return;
         }
 
-        if (ipc.HasVnavmesh && ipc.IsVnavReady())
+        if (!ipc.HasVnavmesh)
         {
-            if (!moveIssuedForCurrentTribe || !ipc.IsVnavMoving())
+            SetStatus("vnavmesh plugin is required to walk to the NPC!", "O plugin vnavmesh é necessário para andar até o NPC!");
+            nextActionUtc = now.AddSeconds(1);
+            return;
+        }
+
+        if (!ipc.IsVnavReady())
+        {
+            SetStatus($"Waiting for vnavmesh to load {tribe.NameEn} map...", $"Aguardando vnavmesh carregar o mapa de {tribe.NamePt}...");
+            nextActionUtc = now.AddMilliseconds(600);
+            return;
+        }
+
+        // Auto-mount before flying if the NPC is far away (>18m)
+        if (dist > 18f && !isMounted && !Plugin.Condition[ConditionFlag.Casting] && mountAttemptsForCurrentTribe < 2)
+        {
+            ipc.StopMovement();
+            var am = ActionManager.Instance();
+            if (am != null)
             {
-                var shouldFly = dist > 16f;
-                ipc.MoveTo(targetPos, fly: shouldFly);
-                moveIssuedForCurrentTribe = true;
+                am->UseAction(ActionType.GeneralAction, 9); // Mount Roulette
+                mountAttemptsForCurrentTribe++;
+                SetStatus($"Mounting up for {tribe.QuestGiverNpc} ({dist:F0}m)...", $"Montando para ir até {tribe.QuestGiverNpc} ({dist:F0}m)...");
+                nextActionUtc = now.AddMilliseconds(2200);
+                return;
             }
+        }
+
+        if (Plugin.Condition[ConditionFlag.Casting])
+        {
+            nextActionUtc = now.AddMilliseconds(400);
+            return;
+        }
+
+        if (!moveIssuedForCurrentTribe || !ipc.IsVnavMoving())
+        {
+            // Project NPC position onto the NavMesh so vnavmesh never rejects elevated/counter NPCs
+            var navDest = ipc.NearestNavPoint(targetPos, 8f, 8f) ?? targetPos;
+            var shouldFly = dist > 18f && isMounted;
+            var ok = ipc.MoveTo(navDest, fly: shouldFly);
+            if (!ok && shouldFly)
+            {
+                // Fallback to ground pathing if aerial pathing isn't available in this zone
+                ok = ipc.MoveTo(navDest, fly: false);
+            }
+            Plugin.Log.Info($"[AlliedSocieties] MoveTo {tribe.QuestGiverNpc} ({navDest.X:F1}, {navDest.Y:F1}, {navDest.Z:F1}, fly={shouldFly}) -> ok={ok}");
+            moveIssuedForCurrentTribe = true;
+            nextActionUtc = now.AddMilliseconds(1000);
+            return;
         }
 
         SetStatus(

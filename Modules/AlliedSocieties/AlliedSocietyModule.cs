@@ -255,6 +255,14 @@ public sealed class AlliedSocietyModule : ITweakModule
                 ImGui.SameLine();
 
             var selectedGs = config.TribeGearsets.TryGetValue(tribe.Id, out var gs) ? gs : 0;
+            // Ensure any previously saved gearset still matches the tribe's allowed role
+            if (selectedGs > 0)
+            {
+                var savedJobId = GearsetHelper.GetJobIdForUserIndex(selectedGs);
+                if (!GearsetHelper.IsJobAllowedForRole(savedJobId, tribe.Role))
+                    selectedGs = 0;
+            }
+
             var preview = selectedGs <= 0
                 ? T("Manter Job atual", "Keep current Job")
                 : GearsetHelper.GetLabelForUserIndex(selectedGs);
@@ -268,14 +276,22 @@ public sealed class AlliedSocietyModule : ITweakModule
                     Plugin.Configuration.Save();
                 }
 
+                var eligibleCount = 0;
                 foreach (var entry in cachedGearsets)
                 {
+                    if (entry.Role != tribe.Role) continue;
+                    eligibleCount++;
                     var sel = entry.UserIndex == selectedGs;
                     if (ImGui.Selectable(entry.DisplayLabel, sel))
                     {
                         config.TribeGearsets[tribe.Id] = entry.UserIndex;
                         Plugin.Configuration.Save();
                     }
+                }
+
+                if (eligibleCount == 0)
+                {
+                    ImGui.TextDisabled(T($"Nenhum gearset de {roleTag} encontrado", $"No {roleTag} gearsets found"));
                 }
                 ImGui.EndCombo();
             }

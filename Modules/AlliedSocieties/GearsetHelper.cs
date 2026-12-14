@@ -4,7 +4,7 @@ using Lumina.Excel.Sheets;
 
 namespace FrenzyTweaks.Modules.AlliedSocieties;
 
-public readonly record struct GearsetEntry(int UserIndex, byte JobId, string JobAbbr, string Name)
+public readonly record struct GearsetEntry(int UserIndex, byte JobId, string JobAbbr, string Name, TribeRoleType? Role)
 {
     public string DisplayLabel => $"[{UserIndex}] {JobAbbr} — {Name}";
 }
@@ -12,6 +12,23 @@ public readonly record struct GearsetEntry(int UserIndex, byte JobId, string Job
 public static unsafe class GearsetHelper
 {
     private const int MaxGearsetCount = 100;
+
+    /// <summary>
+    /// Maps an FFXIV ClassJob RowId to its Allied Society role (Combat / Crafter / Gatherer).
+    /// Returns null for Blue Mage (36) or invalid IDs that cannot participate in Allied Society dailies.
+    /// </summary>
+    public static TribeRoleType? GetRoleForJob(byte jobId)
+    {
+        if (jobId == 0 || jobId == 36) return null; // 36 = BLU (restricted from Allied Societies)
+        if (jobId is >= 8 and <= 15) return TribeRoleType.Crafter;   // CRP..CUL (DoH)
+        if (jobId is >= 16 and <= 18) return TribeRoleType.Gatherer; // MIN, BTN, FSH (DoL)
+        return TribeRoleType.Combat;                                 // DoW / DoM
+    }
+
+    public static bool IsJobAllowedForRole(byte jobId, TribeRoleType requiredRole)
+    {
+        return GetRoleForJob(jobId) == requiredRole;
+    }
 
     public static List<GearsetEntry> EnumerateAllGearsets()
     {
@@ -32,7 +49,7 @@ public static unsafe class GearsetHelper
             if (string.IsNullOrWhiteSpace(abbr)) abbr = $"#{jobId}";
 
             var name = entry->NameString ?? string.Empty;
-            result.Add(new GearsetEntry(i + 1, jobId, abbr, name));
+            result.Add(new GearsetEntry(i + 1, jobId, abbr, name, GetRoleForJob(jobId)));
         }
         return result;
     }
