@@ -47,6 +47,30 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint hWnd, out WinRect lpRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(nint hWnd);
+
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
     // ── Standard DXGI COM IIDs & Delegates ──
     private static readonly Guid IidDxgiDevice3 = new("6007896c-3244-4afd-bf18-a6d3beda5023");
     private static readonly Guid IidDxgiAdapter3 = new("645967a4-1392-4310-a798-8053ce3e93fd");
@@ -78,25 +102,40 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int QueryVideoMemoryInfoDelegate(nint thisPtr, uint nodeIndex, uint memorySegmentGroup, out DxgiQueryVideoMemoryInfo info);
 
-    // Native FFXIV SystemConfig options that drive the largest VRAM allocations (Render Targets, Shadow Maps, Textures)
+    // Native FFXIV SystemConfig options that drive the largest VRAM & GPU allocations (Ultra-Potato profile)
     private static readonly (string OptionName, uint LowVramValue, bool IsRenderScale)[] VramSaverProfile =
     [
-        ("LODType_DX11",               1,  false), // Enable LOD for distant objects
-        ("ShadowLOD_DX11",             1,  false), // Enable Shadow LOD
-        ("ShadowTextureSizeType_DX11", 0,  false), // Low 512px shadow maps (cuts ~150-300MB)
-        ("ShadowSoftShadowType_DX11",  0,  false), // Weak soft shadows
-        ("OcclusionCulling_DX11",      1,  false), // Enable occlusion culling
-        ("DisplayObjectLimitType",     4,  false), // Minimum displayed players/objects
-        ("SSAO_DX11",                  0,  false), // Disable HBAO+/GTAO render targets
-        ("Glare_DX11",                 0,  false), // Disable glare buffer
-        ("WaterWet_DX11",              0,  false), // Disable wet surface buffer
-        ("ParallaxOcclusion_DX11",     0,  false), // Normal parallax
-        ("GrassQuality_DX11",          0,  false), // Off grass
-        ("DynamicRezoType",            1,  true),  // Enable Dynamic Resolution
-        ("GraphicsRezoScale",          50, true),  // 50% 3D Resolution Scale (75% fewer render target pixels!)
+        ("LODType_DX11",                   1,  false), // Enable LOD for distant objects
+        ("ShadowLOD_DX11",                 1,  false), // Enable Shadow LOD
+        ("ShadowTextureSizeType_DX11",     0,  false), // Low 512px shadow maps
+        ("ShadowSoftShadowType_DX11",      0,  false), // Weak soft shadows
+        ("ShadowVisibilityTypeSelf_DX11",  0,  false), // Disable self shadow
+        ("ShadowVisibilityTypeParty_DX11", 0,  false), // Disable party shadows
+        ("ShadowVisibilityTypeOther_DX11", 0,  false), // Disable other player shadows
+        ("ShadowVisibilityTypeEnemy_DX11", 0,  false), // Disable enemy shadows
+        ("OcclusionCulling_DX11",          1,  false), // Enable occlusion culling
+        ("DisplayObjectLimitType",         4,  false), // Minimum displayed players/objects
+        ("SSAO_DX11",                      0,  false), // Disable HBAO+/GTAO
+        ("Glare_DX11",                     0,  false), // Disable glare
+        ("WaterWet_DX11",                  0,  false), // Disable wet surface buffer
+        ("ReflectionType_DX11",            0,  false), // Disable real-time reflections
+        ("RadialBlur_DX11",                0,  false), // Disable radial blur
+        ("DepthOfField_DX11",              0,  false), // Disable depth of field
+        ("AntiAliasing_DX11",              0,  false), // Disable anti-aliasing
+        ("ParallaxOcclusion_DX11",         0,  false), // Normal parallax
+        ("GrassQuality_DX11",              0,  false), // Off grass
+        ("PhysicsTypeSelf_DX11",           0,  false), // Off self physics
+        ("PhysicsTypeParty_DX11",          0,  false), // Off party physics
+        ("PhysicsTypeOther_DX11",          0,  false), // Off other physics
+        ("MapResolution_DX11",             0,  false), // Lowest map resolution
+        ("TextureFilterQuality_DX11",      0,  false), // Bilinear texture filter
+        ("TextureAnisotropicQuality_DX11", 0,  false), // Minimum anisotropic filtering
+        ("DynamicRezoType",                1,  true),  // Enable Dynamic Resolution
+        ("GraphicsRezoScale",              50, true),  // 50% 3D Resolution Scale (75% fewer render target pixels!)
     ];
 
     private readonly MemoryOptimizerConfig cfg;
+    private readonly Dx11PotatoHook potatoHook;
     private readonly int currentPid;
     private readonly Stopwatch clock = Stopwatch.StartNew();
 
@@ -106,6 +145,9 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     private bool trimmedSinceFocusLost;
     private bool vramSaverAppliedNow;
     private bool vramSaverAppliedByBackground;
+    private bool windowShrunkNow;
+    private nint shrunkHwnd;
+    private WinRect savedWindowRect;
     private double nextAutoTrimSec;
     private double nextStatsSampleSec;
     private uint lastTerritoryId;
@@ -136,7 +178,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     public string SummaryEn => "Flushes idle physical RAM (K32EmptyWorkingSet + HeapCompact + .NET GC), trims DX11 VRAM, and provides reversible VRAM Saver mode.";
     public string SummaryPt => "Libera RAM física ociosa (K32EmptyWorkingSet + HeapCompact + .NET GC), faz DXGI Trim e oferece Modo Economia de VRAM reversível.";
 
-    public bool IsActive => cfg.Enabled || vramSaverAppliedNow || cfg.VramSaverOnBackground;
+    public bool IsActive => cfg.Enabled || vramSaverAppliedNow || cfg.VramSaverOnBackground || cfg.PotatoTexturesEnabled || cfg.ShrinkWindowOnBackground;
     public bool SupportsMiniHud => true;
 
     public MemoryOptimizerModule(MemoryOptimizerConfig config)
@@ -144,6 +186,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
         cfg = config;
         cfg.SavedVramOriginalSettings ??= new Dictionary<string, uint>(StringComparer.Ordinal);
         currentPid = Environment.ProcessId;
+        potatoHook = new Dx11PotatoHook(cfg);
         SampleMemoryStats();
         nextAutoTrimSec = clock.Elapsed.TotalSeconds + Math.Max(5, cfg.IntervalSeconds);
 
@@ -202,6 +245,24 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             {
                 RestoreVramSaverSettings();
             }
+        }
+
+        // 2b. Automatic Tiny Window in Background (cuts 80-90% of GPU Render Target VRAM!)
+        if (cfg.ShrinkWindowOnBackground)
+        {
+            if (!isWindowFocused && !windowShrunkNow && lostFocusAtSec >= 0
+                && (now - lostFocusAtSec) >= Math.Max(1, cfg.BackgroundDelaySeconds))
+            {
+                ShrinkGameWindow();
+            }
+            else if (isWindowFocused && windowShrunkNow)
+            {
+                RestoreGameWindow();
+            }
+        }
+        else if (windowShrunkNow)
+        {
+            RestoreGameWindow();
         }
 
         if (!cfg.Enabled) return;
@@ -380,6 +441,66 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
         catch (Exception ex)
         {
             Plugin.Log.Warning(ex, "[MemoryOptimizer] Failed to restore original VRAM Saver settings.");
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  TINY BACKGROUND WINDOW (SHRINKS DX11 RENDER TARGETS BY ~80-90%)
+    // ════════════════════════════════════════════════════════════════════════
+
+    private void ShrinkGameWindow()
+    {
+        try
+        {
+            // Only shrink in Windowed mode (ScreenMode == 0) to never interfere with Exclusive Fullscreen
+            if (Plugin.GameConfig.System.TryGetUInt("ScreenMode", out var screenMode) && screenMode != 0)
+                return;
+
+            using var proc = Process.GetCurrentProcess();
+            var hwnd = proc.MainWindowHandle;
+            if (hwnd == nint.Zero || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+
+            if (!GetWindowRect(hwnd, out var rect)) return;
+            var curW = rect.Right - rect.Left;
+            var curH = rect.Bottom - rect.Top;
+            var targetW = Math.Clamp(cfg.ShrinkWindowWidth, 240, 800);
+            var targetH = Math.Clamp(cfg.ShrinkWindowHeight, 135, 450);
+            if (curW <= targetW + 20 && curH <= targetH + 20) return;
+
+            savedWindowRect = rect;
+            shrunkHwnd = hwnd;
+            if (SetWindowPos(hwnd, nint.Zero, rect.Left, rect.Top, targetW, targetH, SwpNoZOrder | SwpNoActivate))
+            {
+                windowShrunkNow = true;
+                _ = TryTrimDxgiDevice(cfg.VramLowFrameLatency);
+                Plugin.Log.Info($"[MemoryOptimizer] Shrunk background window {curW}x{curH} -> {targetW}x{targetH} to save GPU VRAM.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[MemoryOptimizer] Failed to shrink background window.");
+        }
+    }
+
+    private void RestoreGameWindow()
+    {
+        if (!windowShrunkNow) return;
+        try
+        {
+            var hwnd = shrunkHwnd != nint.Zero ? shrunkHwnd : Process.GetCurrentProcess().MainWindowHandle;
+            var origW = savedWindowRect.Right - savedWindowRect.Left;
+            var origH = savedWindowRect.Bottom - savedWindowRect.Top;
+            if (hwnd != nint.Zero && origW >= 300 && origH >= 200)
+            {
+                SetWindowPos(hwnd, nint.Zero, savedWindowRect.Left, savedWindowRect.Top, origW, origH, SwpNoZOrder | SwpNoActivate);
+                Plugin.Log.Info($"[MemoryOptimizer] Restored window size to {origW}x{origH}.");
+            }
+        }
+        catch { }
+        finally
+        {
+            windowShrunkNow = false;
+            shrunkHwnd = nint.Zero;
         }
     }
 
@@ -752,6 +873,62 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             }
         }
 
+        // ── Card 2b: Ultra-Potato Mode (PS1 Smooth Textures + Tiny Background Window) ──
+        using (UiCard.Begin(T("Ultra-Potato Mode (PS1 Smooth Map & Tiny Window)", "Modo Ultra-Batata (Mapa Liso PS1 & Janela Minúscula)")))
+        {
+            var potatoTex = cfg.PotatoTexturesEnabled;
+            if (UiControls.SettingToggleRow(
+                "vram_potato_tex",
+                T("PS1 Smooth 3D Textures (Skip high-res mipmaps in DX11)", "Texturas 3D Lisas / PS1 (Pula mipmaps pesados no DX11)"),
+                ref potatoTex,
+                T("Off by default. Cuts 3D map/gear texture VRAM by up to 98% while keeping UI, fonts & icons sharp! Teleport or change zones to apply.",
+                  "Desligado por padrão. Corta até 98% da VRAM de texturas do mapa/armaduras mantendo UI, fontes e ícones nítidos! Teleporte ou troque de zona para aplicar.")))
+            {
+                cfg.PotatoTexturesEnabled = potatoTex;
+                potatoHook.SyncState();
+                dirty = true;
+            }
+
+            if (cfg.PotatoTexturesEnabled)
+            {
+                var mipSkip = cfg.PotatoTextureMipSkip;
+                var levelLabel = mipSkip switch
+                {
+                    1 => T("1 — Mild (-75% tex VRAM)", "1 — Leve (-75% VRAM de textura)"),
+                    2 => T("2 — Low (-93% tex VRAM)", "2 — Baixo (-93% VRAM de textura)"),
+                    3 => T("3 — PS1 Smooth (-98% tex VRAM)", "3 — PS1 Liso (-98% VRAM de textura)"),
+                    _ => T("4 — Extreme Potato (max smooth)", "4 — Batata Extrema (máximo liso)"),
+                };
+                if (UiControls.SettingSliderIntRow(
+                    "vram_mip_skip",
+                    T("Texture Downgrade Intensity", "Intensidade do Modo Liso"),
+                    ref mipSkip, 1, 4, "%d", levelLabel))
+                {
+                    cfg.PotatoTextureMipSkip = mipSkip;
+                    dirty = true;
+                }
+
+                UiControls.InsetNote(
+                    T($"DX11 Hook: {(potatoHook.IsHooked ? "ACTIVE" : "IDLE")}  •  Textures downscaled: {potatoHook.DownscaledCount:N0}  •  Est. texture VRAM saved: {FormatMb(potatoHook.EstimatedSavedBytes)}",
+                      $"Hook DX11: {(potatoHook.IsHooked ? "ATIVO" : "INATIVO")}  •  Texturas reduzidas: {potatoHook.DownscaledCount:N0}  •  VRAM economizada (est.): {FormatMb(potatoHook.EstimatedSavedBytes)}"),
+                    potatoHook.IsHooked ? Theme.GreenAccent : Theme.TextMuted);
+            }
+
+            var shrinkWin = cfg.ShrinkWindowOnBackground;
+            if (UiControls.SettingToggleRow(
+                "vram_shrink_win",
+                T("Shrink window to tiny size in background (Windowed mode)", "Encolher janela em segundo plano (Modo Janela)"),
+                ref shrinkWin,
+                T("Off by default. Resizes unfocused window to 360×202 to cut ~80–90% of GPU Render Target VRAM, then restores exact size on focus!",
+                  "Desligado por padrão. Reduz a janela sem foco para 360×202 cortando ~80–90% da VRAM dos Render Targets, e restaura o tamanho exato ao clicar de volta!")))
+            {
+                cfg.ShrinkWindowOnBackground = shrinkWin;
+                if (!shrinkWin && windowShrunkNow)
+                    RestoreGameWindow();
+                dirty = true;
+            }
+        }
+
         // ── Card 3: Multi-Box & Auto-Trim Rules ──
         using (UiCard.Begin(T("Multi-Box & Auto-Trim Rules", "Regras de Multi-Box & Limpeza Automática")))
         {
@@ -925,6 +1102,9 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     public void Dispose()
     {
         disposed = true;
+        potatoHook.Dispose();
+        if (windowShrunkNow)
+            RestoreGameWindow();
         // Restore user's original graphics if background VRAM Saver was temporarily active
         if (vramSaverAppliedNow && vramSaverAppliedByBackground)
             RestoreVramSaverSettings();

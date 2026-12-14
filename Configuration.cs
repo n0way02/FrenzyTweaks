@@ -74,6 +74,11 @@ public sealed class MemoryOptimizerConfig
     public bool VramSaverOnBackground { get; set; } = false;
     public bool VramReduceRenderScale { get; set; } = true;
     public bool VramLowFrameLatency { get; set; } = true;
+    public bool ShrinkWindowOnBackground { get; set; } = false;
+    public int ShrinkWindowWidth { get; set; } = 360;
+    public int ShrinkWindowHeight { get; set; } = 202;
+    public bool PotatoTexturesEnabled { get; set; } = false;
+    public int PotatoTextureMipSkip { get; set; } = 3; // 2 = Low (-93% tex VRAM), 3 = Ultra PS1 (-98% tex VRAM)
     public Dictionary<string, uint> SavedVramOriginalSettings { get; set; } = new(StringComparer.Ordinal);
 }
 
