@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Dalamud.Hooking;
@@ -7,64 +8,63 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 namespace FrenzyTweaks.Modules.MemoryOptimizer;
 
 /// <summary>
-/// Safe DirectX 11 ID3D11Device::CreateTexture2D (vtable slot 5) mip-skip hook ("Potato / PS1 Smooth Textures").
-/// Strictly targets static, mipmapped 3D ShaderResource textures (map, terrain, gear, props) while leaving
-/// ALL UI, fonts, icons, minimaps, ImGui, render targets, depth buffers, and cubemaps 100% untouched.
-/// Falls back automatically to the original CreateTexture2D call if any modified descriptor is rejected.
+/// Instant DirectX 11 "PS1 Smooth / Potato Map" hook via ID3D11DeviceContext::PSSetSamplers (vtable slot 10).
+/// Clones each non-comparison game sampler with high MinLOD + MipLODBias (1..4 intensity) while preserving
+/// exact AddressU/V/W and BorderColor. Because FFXIV UI/fonts/icons have MipLevels == 1, the GPU clamps their
+/// LOD to 0 automatically — keeping UI 100% crisp while turning all 3D terrain, maps, walls, and gear smooth
+/// instantaneously on toggle with zero zone reload needed!
 /// </summary>
 public sealed unsafe class Dx11PotatoHook : IDisposable
 {
-    private const uint D3D11BindShaderResource = 0x8;
-    private const uint D3D11UsageDefault = 0;
-    private const uint D3D11UsageImmutable = 1;
+    private const uint D3D11FilterMinMagMipPoint = 0x0;
+    private const uint D3D11FilterMinMagMipLinear = 0x15;
+    private const uint D3D11FilterComparisonMin = 0x80;
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct DxgiSampleDesc
+    private struct D3D11SamplerDesc
     {
-        public uint Count;
-        public uint Quality;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct D3D11Texture2DDesc
-    {
-        public uint Width;
-        public uint Height;
-        public uint MipLevels;
-        public uint ArraySize;
-        public uint Format;
-        public DxgiSampleDesc SampleDesc;
-        public uint Usage;
-        public uint BindFlags;
-        public uint CpuAccessFlags;
-        public uint MiscFlags;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct D3D11SubresourceData
-    {
-        public nint pSysMem;
-        public uint SysMemPitch;
-        public uint SysMemSlicePitch;
+        public uint Filter;
+        public uint AddressU;
+        public uint AddressV;
+        public uint AddressW;
+        public float MipLODBias;
+        public uint MaxAnisotropy;
+        public uint ComparisonFunc;
+        public float BorderColor0;
+        public float BorderColor1;
+        public float BorderColor2;
+        public float BorderColor3;
+        public float MinLOD;
+        public float MaxLOD;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int CreateTexture2DDelegate(
-        nint thisPtr,
-        D3D11Texture2DDesc* pDesc,
-        D3D11SubresourceData* pInitialData,
-        nint* ppTexture2D);
+    private delegate void GetImmediateContextDelegate(nint devicePtr, out nint ppImmediateContext);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateSamplerStateDelegate(nint devicePtr, D3D11SamplerDesc* pSamplerDesc, out nint ppSamplerState);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GetSamplerDescDelegate(nint samplerPtr, out D3D11SamplerDesc pDesc);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint ReleaseDelegate(nint unknownPtr);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void PsSetSamplersDelegate(nint contextPtr, uint startSlot, uint numSamplers, nint* ppSamplers);
 
     private readonly MemoryOptimizerConfig cfg;
-    private Hook<CreateTexture2DDelegate>? hook;
+    private readonly ConcurrentDictionary<(nint OrigSampler, int Level), nint> samplerCache = new();
+
+    private nint d3d11DevicePtr;
+    private nint immediateContextPtr;
+    private Hook<PsSetSamplersDelegate>? psSetSamplersHook;
     private bool initAttempted;
+    private long interceptedCalls;
 
-    private long downscaledCount;
-    private long estimatedSavedBytes;
-
-    public bool IsHooked => hook != null && hook.IsEnabled;
-    public long DownscaledCount => Interlocked.Read(ref downscaledCount);
-    public long EstimatedSavedBytes => Interlocked.Read(ref estimatedSavedBytes);
+    public bool IsHooked => psSetSamplersHook != null && psSetSamplersHook.IsEnabled;
+    public int CachedPotatoSamplers => samplerCache.Count;
+    public long InterceptedCalls => Interlocked.Read(ref interceptedCalls);
 
     public Dx11PotatoHook(MemoryOptimizerConfig config)
     {
@@ -83,9 +83,9 @@ public sealed unsafe class Dx11PotatoHook : IDisposable
 
     private void EnsureEnabled()
     {
-        if (hook != null)
+        if (psSetSamplersHook != null)
         {
-            if (!hook.IsEnabled) hook.Enable();
+            if (!psSetSamplersHook.IsEnabled) psSetSamplersHook.Enable();
             return;
         }
 
@@ -97,103 +97,164 @@ public sealed unsafe class Dx11PotatoHook : IDisposable
             var gfxDevice = Device.Instance();
             if (gfxDevice == null) return;
 
-            var d3d11Dev = (nint)gfxDevice->D3D11Forwarder;
-            if (d3d11Dev == nint.Zero) return;
+            d3d11DevicePtr = (nint)gfxDevice->D3D11Forwarder;
+            if (d3d11DevicePtr == nint.Zero) return;
 
-            var vtable = *(nint*)d3d11Dev;
-            if (vtable == nint.Zero) return;
+            var devVtable = *(nint*)d3d11DevicePtr;
+            if (devVtable == nint.Zero) return;
 
-            // ID3D11Device::CreateTexture2D is vtable slot 5:
-            // IUnknown(0..2), CreateBuffer(3), CreateTexture1D(4), CreateTexture2D(5)
-            var createTex2DPtr = *((nint*)vtable + 5);
-            if (createTex2DPtr == nint.Zero) return;
+            // ID3D11Device::GetImmediateContext is vtable slot 40
+            var getCtxPtr = *((nint*)devVtable + 40);
+            var getCtx = Marshal.GetDelegateForFunctionPointer<GetImmediateContextDelegate>(getCtxPtr);
+            getCtx(d3d11DevicePtr, out immediateContextPtr);
+            if (immediateContextPtr == nint.Zero) return;
 
-            hook = Plugin.GameInteropProvider.HookFromAddress<CreateTexture2DDelegate>(createTex2DPtr, DetourCreateTexture2D);
-            hook.Enable();
-            Plugin.Log.Info($"[MemoryOptimizer] DX11 Potato Textures hook enabled at 0x{createTex2DPtr:X}.");
+            var ctxVtable = *(nint*)immediateContextPtr;
+            if (ctxVtable == nint.Zero) return;
+
+            // ID3D11DeviceContext::PSSetSamplers is vtable slot 10
+            var psSetSamplersPtr = *((nint*)ctxVtable + 10);
+            if (psSetSamplersPtr == nint.Zero) return;
+
+            psSetSamplersHook = Plugin.GameInteropProvider.HookFromAddress<PsSetSamplersDelegate>(psSetSamplersPtr, DetourPsSetSamplers);
+            psSetSamplersHook.Enable();
+            Plugin.Log.Info($"[MemoryOptimizer] DX11 Instant Potato Sampler hook enabled at 0x{psSetSamplersPtr:X}.");
         }
         catch (Exception ex)
         {
-            Plugin.Log.Warning(ex, "[MemoryOptimizer] Failed to initialize DX11 CreateTexture2D hook.");
+            Plugin.Log.Warning(ex, "[MemoryOptimizer] Failed to initialize DX11 PSSetSamplers hook.");
         }
     }
 
     private void Disable()
     {
-        if (hook != null && hook.IsEnabled)
+        if (psSetSamplersHook != null && psSetSamplersHook.IsEnabled)
         {
-            hook.Disable();
-            Plugin.Log.Info("[MemoryOptimizer] DX11 Potato Textures hook disabled.");
+            psSetSamplersHook.Disable();
+            Plugin.Log.Info("[MemoryOptimizer] DX11 Instant Potato Sampler hook disabled.");
         }
     }
 
-    private int DetourCreateTexture2D(
-        nint thisPtr,
-        D3D11Texture2DDesc* pDesc,
-        D3D11SubresourceData* pInitialData,
-        nint* ppTexture2D)
+    private void DetourPsSetSamplers(nint contextPtr, uint startSlot, uint numSamplers, nint* ppSamplers)
     {
-        if (cfg.PotatoTexturesEnabled
-            && pDesc != null
-            && pInitialData != null
-            && pDesc->ArraySize == 1
-            && pDesc->SampleDesc.Count <= 1
-            && pDesc->BindFlags == D3D11BindShaderResource
-            && pDesc->MiscFlags == 0
-            && (pDesc->Usage == D3D11UsageDefault || pDesc->Usage == D3D11UsageImmutable)
-            && pDesc->MipLevels > 2
-            && (pDesc->Width >= 256 || pDesc->Height >= 256)
-            && (pDesc->Width & 3) == 0
-            && (pDesc->Height & 3) == 0)
+        if (!cfg.PotatoTexturesEnabled || ppSamplers == null || numSamplers == 0 || numSamplers > 16)
         {
-            var targetSkip = Math.Clamp(cfg.PotatoTextureMipSkip, 1, 4);
-            var actualSkip = 0;
-            var w = pDesc->Width;
-            var h = pDesc->Height;
-
-            // Step down mip levels safely, keeping dimensions >= 32 and multiple of 4 (BCn block alignment)
-            while (actualSkip < targetSkip
-                && (pDesc->MipLevels - (uint)actualSkip) > 2
-                && (w >> 1) >= 32
-                && (h >> 1) >= 32
-                && ((w >> 1) & 3) == 0
-                && ((h >> 1) & 3) == 0)
-            {
-                w >>= 1;
-                h >>= 1;
-                actualSkip++;
-            }
-
-            if (actualSkip > 0)
-            {
-                var modDesc = *pDesc;
-                modDesc.Width = w;
-                modDesc.Height = h;
-                modDesc.MipLevels = pDesc->MipLevels - (uint)actualSkip;
-
-                var hr = hook!.Original(thisPtr, &modDesc, pInitialData + actualSkip, ppTexture2D);
-                if (hr == 0)
-                {
-                    // Rough VRAM estimate: BCn averages ~1 byte/pixel (0.5 for BC1, 1.0 for BC3/BC5/BC7)
-                    var origPixels = (long)pDesc->Width * pDesc->Height;
-                    var newPixels = (long)w * h;
-                    var saved = Math.Max(0, (origPixels - newPixels) * 4 / 3);
-                    Interlocked.Increment(ref downscaledCount);
-                    Interlocked.Add(ref estimatedSavedBytes, saved);
-                    return 0;
-                }
-            }
+            psSetSamplersHook!.Original(contextPtr, startSlot, numSamplers, ppSamplers);
+            return;
         }
 
-        return hook!.Original(thisPtr, pDesc, pInitialData, ppTexture2D);
+        var level = Math.Clamp(cfg.PotatoTextureMipSkip, 1, 4);
+        var modified = stackalloc nint[(int)numSamplers];
+        var anyChanged = false;
+
+        for (var i = 0; i < (int)numSamplers; i++)
+        {
+            var orig = ppSamplers[i];
+            if (orig == nint.Zero)
+            {
+                modified[i] = nint.Zero;
+                continue;
+            }
+
+            var replacement = GetOrCreatePotatoSampler(orig, level);
+            modified[i] = replacement != nint.Zero ? replacement : orig;
+            if (modified[i] != orig) anyChanged = true;
+        }
+
+        if (anyChanged)
+            Interlocked.Increment(ref interceptedCalls);
+
+        psSetSamplersHook!.Original(contextPtr, startSlot, numSamplers, anyChanged ? modified : ppSamplers);
+    }
+
+    private nint GetOrCreatePotatoSampler(nint origSampler, int level)
+    {
+        var key = (origSampler, level);
+        if (samplerCache.TryGetValue(key, out var cached))
+            return cached;
+
+        try
+        {
+            // ID3D11SamplerState::GetDesc is vtable slot 7: IUnknown(3) + ID3D11DeviceChild(4) = 7
+            var sampVtable = *(nint*)origSampler;
+            if (sampVtable == nint.Zero) return nint.Zero;
+
+            var getDesc = Marshal.GetDelegateForFunctionPointer<GetSamplerDescDelegate>(*((nint*)sampVtable + 7));
+            getDesc(origSampler, out var desc);
+
+            // Never modify shadow comparison samplers (prevents shadow artifacts)
+            if (desc.Filter >= D3D11FilterComparisonMin)
+            {
+                samplerCache[key] = nint.Zero;
+                return nint.Zero;
+            }
+
+            // Apply Potato LOD bias & MinLOD (UI textures have MipLevels=1 so GPU clamps them to 0 = sharp!)
+            desc.MaxAnisotropy = 1;
+            switch (level)
+            {
+                case 1:
+                    desc.Filter = D3D11FilterMinMagMipLinear;
+                    desc.MipLODBias = 2.5f;
+                    desc.MinLOD = 2.0f;
+                    break;
+                case 2:
+                    desc.Filter = D3D11FilterMinMagMipLinear;
+                    desc.MipLODBias = 4.5f;
+                    desc.MinLOD = 3.5f;
+                    break;
+                case 3:
+                    desc.Filter = D3D11FilterMinMagMipLinear;
+                    desc.MipLODBias = 7.5f;
+                    desc.MinLOD = 5.0f;
+                    break;
+                default:
+                    desc.Filter = D3D11FilterMinMagMipPoint;
+                    desc.MipLODBias = 12.0f;
+                    desc.MinLOD = 7.0f;
+                    break;
+            }
+
+            // ID3D11Device::CreateSamplerState is vtable slot 23
+            var devVtable = *(nint*)d3d11DevicePtr;
+            var createSamp = Marshal.GetDelegateForFunctionPointer<CreateSamplerStateDelegate>(*((nint*)devVtable + 23));
+            if (createSamp(d3d11DevicePtr, &desc, out var newSampler) == 0 && newSampler != nint.Zero)
+            {
+                samplerCache[key] = newSampler;
+                return newSampler;
+            }
+        }
+        catch { }
+
+        samplerCache[key] = nint.Zero;
+        return nint.Zero;
     }
 
     public void Dispose()
     {
         try
         {
-            hook?.Dispose();
-            hook = null;
+            psSetSamplersHook?.Dispose();
+            psSetSamplersHook = null;
+
+            foreach (var kv in samplerCache)
+            {
+                if (kv.Value != nint.Zero)
+                {
+                    var vt = *(nint*)kv.Value;
+                    if (vt != nint.Zero)
+                        Marshal.GetDelegateForFunctionPointer<ReleaseDelegate>(*((nint*)vt + 2))(kv.Value);
+                }
+            }
+            samplerCache.Clear();
+
+            if (immediateContextPtr != nint.Zero)
+            {
+                var vt = *(nint*)immediateContextPtr;
+                if (vt != nint.Zero)
+                    Marshal.GetDelegateForFunctionPointer<ReleaseDelegate>(*((nint*)vt + 2))(immediateContextPtr);
+                immediateContextPtr = nint.Zero;
+            }
         }
         catch { }
     }

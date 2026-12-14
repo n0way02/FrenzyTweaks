@@ -59,8 +59,13 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     [DllImport("user32.dll")]
     private static extern bool IsZoomed(nint hWnd);
 
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
+    private const int SwMaximize = 3;
+    private const int SwRestore = 9;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WinRect
@@ -146,6 +151,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     private bool vramSaverAppliedNow;
     private bool vramSaverAppliedByBackground;
     private bool windowShrunkNow;
+    private bool windowWasZoomed;
     private nint shrunkHwnd;
     private WinRect savedWindowRect;
     private double nextAutoTrimSec;
@@ -452,13 +458,13 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     {
         try
         {
-            // Only shrink in Windowed mode (ScreenMode == 0) to never interfere with Exclusive Fullscreen
-            if (Plugin.GameConfig.System.TryGetUInt("ScreenMode", out var screenMode) && screenMode != 0)
+            // Block only Exclusive Fullscreen (ScreenMode == 1); works in Windowed (0) AND Borderless Windowed (2)!
+            if (Plugin.GameConfig.System.TryGetUInt("ScreenMode", out var screenMode) && screenMode == 1)
                 return;
 
             using var proc = Process.GetCurrentProcess();
             var hwnd = proc.MainWindowHandle;
-            if (hwnd == nint.Zero || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+            if (hwnd == nint.Zero || IsIconic(hwnd)) return;
 
             if (!GetWindowRect(hwnd, out var rect)) return;
             var curW = rect.Right - rect.Left;
@@ -467,13 +473,18 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             var targetH = Math.Clamp(cfg.ShrinkWindowHeight, 135, 450);
             if (curW <= targetW + 20 && curH <= targetH + 20) return;
 
+            windowWasZoomed = IsZoomed(hwnd);
             savedWindowRect = rect;
             shrunkHwnd = hwnd;
+
+            if (windowWasZoomed)
+                ShowWindow(hwnd, SwRestore);
+
             if (SetWindowPos(hwnd, nint.Zero, rect.Left, rect.Top, targetW, targetH, SwpNoZOrder | SwpNoActivate))
             {
                 windowShrunkNow = true;
                 _ = TryTrimDxgiDevice(cfg.VramLowFrameLatency);
-                Plugin.Log.Info($"[MemoryOptimizer] Shrunk background window {curW}x{curH} -> {targetW}x{targetH} to save GPU VRAM.");
+                Plugin.Log.Info($"[MemoryOptimizer] Shrunk background window {curW}x{curH} -> {targetW}x{targetH} (mode={screenMode}).");
             }
         }
         catch (Exception ex)
@@ -493,13 +504,16 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             if (hwnd != nint.Zero && origW >= 300 && origH >= 200)
             {
                 SetWindowPos(hwnd, nint.Zero, savedWindowRect.Left, savedWindowRect.Top, origW, origH, SwpNoZOrder | SwpNoActivate);
-                Plugin.Log.Info($"[MemoryOptimizer] Restored window size to {origW}x{origH}.");
+                if (windowWasZoomed)
+                    ShowWindow(hwnd, SwMaximize);
+                Plugin.Log.Info($"[MemoryOptimizer] Restored window size to {origW}x{origH} (zoomed={windowWasZoomed}).");
             }
         }
         catch { }
         finally
         {
             windowShrunkNow = false;
+            windowWasZoomed = false;
             shrunkHwnd = nint.Zero;
         }
     }
@@ -879,10 +893,10 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             var potatoTex = cfg.PotatoTexturesEnabled;
             if (UiControls.SettingToggleRow(
                 "vram_potato_tex",
-                T("PS1 Smooth 3D Textures (Skip high-res mipmaps in DX11)", "Texturas 3D Lisas / PS1 (Pula mipmaps pesados no DX11)"),
+                T("PS1 Smooth 3D Textures (Instant DX11 LOD Override)", "Texturas 3D Lisas / PS1 (LOD DX11 Instantâneo)"),
                 ref potatoTex,
-                T("Off by default. Cuts 3D map/gear texture VRAM by up to 98% while keeping UI, fonts & icons sharp! Teleport or change zones to apply.",
-                  "Desligado por padrão. Corta até 98% da VRAM de texturas do mapa/armaduras mantendo UI, fontes e ícones nítidos! Teleporte ou troque de zona para aplicar.")))
+                T("Off by default. Forces 3D world/map/gear textures to ultra-low mipmaps instantly (no teleport needed!) while keeping UI, fonts & icons crisp.",
+                  "Desligado por padrão. Deixa o mapa/terreno/armaduras lisos na hora (sem precisar teleportar!) mantendo UI, fontes e ícones nítidos.")))
             {
                 cfg.PotatoTexturesEnabled = potatoTex;
                 potatoHook.SyncState();
@@ -894,14 +908,14 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
                 var mipSkip = cfg.PotatoTextureMipSkip;
                 var levelLabel = mipSkip switch
                 {
-                    1 => T("1 — Mild (-75% tex VRAM)", "1 — Leve (-75% VRAM de textura)"),
-                    2 => T("2 — Low (-93% tex VRAM)", "2 — Baixo (-93% VRAM de textura)"),
-                    3 => T("3 — PS1 Smooth (-98% tex VRAM)", "3 — PS1 Liso (-98% VRAM de textura)"),
-                    _ => T("4 — Extreme Potato (max smooth)", "4 — Batata Extrema (máximo liso)"),
+                    1 => T("1 — Mild Smooth (LOD 2)", "1 — Leve (LOD 2)"),
+                    2 => T("2 — Low Poly Smooth (LOD 3.5)", "2 — Liso Médio (LOD 3.5)"),
+                    3 => T("3 — PS1 Smooth (LOD 5)", "3 — PS1 Liso (LOD 5)"),
+                    _ => T("4 — Extreme Pixel/Smooth Potato (LOD 7)", "4 — Batata Extrema PS1 (LOD 7)"),
                 };
                 if (UiControls.SettingSliderIntRow(
                     "vram_mip_skip",
-                    T("Texture Downgrade Intensity", "Intensidade do Modo Liso"),
+                    T("Smoothness Intensity (Instant)", "Intensidade do Modo Liso (Instantâneo)"),
                     ref mipSkip, 1, 4, "%d", levelLabel))
                 {
                     cfg.PotatoTextureMipSkip = mipSkip;
@@ -909,15 +923,15 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
                 }
 
                 UiControls.InsetNote(
-                    T($"DX11 Hook: {(potatoHook.IsHooked ? "ACTIVE" : "IDLE")}  •  Textures downscaled: {potatoHook.DownscaledCount:N0}  •  Est. texture VRAM saved: {FormatMb(potatoHook.EstimatedSavedBytes)}",
-                      $"Hook DX11: {(potatoHook.IsHooked ? "ATIVO" : "INATIVO")}  •  Texturas reduzidas: {potatoHook.DownscaledCount:N0}  •  VRAM economizada (est.): {FormatMb(potatoHook.EstimatedSavedBytes)}"),
+                    T($"DX11 Sampler Hook: {(potatoHook.IsHooked ? "ACTIVE" : "IDLE")}  •  Potato samplers: {potatoHook.CachedPotatoSamplers}  •  Draws overridden: {potatoHook.InterceptedCalls:N0}",
+                      $"Hook DX11 Sampler: {(potatoHook.IsHooked ? "ATIVO" : "INATIVO")}  •  Samplers lisos: {potatoHook.CachedPotatoSamplers}  •  Chamadas aplicadas: {potatoHook.InterceptedCalls:N0}"),
                     potatoHook.IsHooked ? Theme.GreenAccent : Theme.TextMuted);
             }
 
             var shrinkWin = cfg.ShrinkWindowOnBackground;
             if (UiControls.SettingToggleRow(
                 "vram_shrink_win",
-                T("Shrink window to tiny size in background (Windowed mode)", "Encolher janela em segundo plano (Modo Janela)"),
+                T("Shrink window to tiny size in background (Windowed & Borderless)", "Encolher janela em segundo plano (Janela e Sem Bordas)"),
                 ref shrinkWin,
                 T("Off by default. Resizes unfocused window to 360×202 to cut ~80–90% of GPU Render Target VRAM, then restores exact size on focus!",
                   "Desligado por padrão. Reduz a janela sem foco para 360×202 cortando ~80–90% da VRAM dos Render Targets, e restaura o tamanho exato ao clicar de volta!")))

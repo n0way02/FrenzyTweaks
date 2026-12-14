@@ -56,12 +56,12 @@ public sealed class AlliedSocietiesConfig
 public sealed class MemoryOptimizerConfig
 {
     public bool Enabled { get; set; } = false;
-    public bool TrimOnBackground { get; set; } = true;
+    public bool TrimOnBackground { get; set; } = false;
     public int BackgroundDelaySeconds { get; set; } = 3;
-    public bool AutoTrimPeriodic { get; set; } = true;
+    public bool AutoTrimPeriodic { get; set; } = false;
     public int IntervalSeconds { get; set; } = 45;
     public bool PeriodicOnlyWhenBackground { get; set; } = true;
-    public bool TrimOnZoneChange { get; set; } = true;
+    public bool TrimOnZoneChange { get; set; } = false;
     public bool SkipInCombat { get; set; } = true;
     public int MinWorkingSetMb { get; set; } = 700;
     public bool UseEmptyWorkingSet { get; set; } = true;
@@ -72,13 +72,13 @@ public sealed class MemoryOptimizerConfig
     // VRAM Saver & DX11 GPU Optimizer (all OFF by default)
     public bool VramSaverEnabled { get; set; } = false;
     public bool VramSaverOnBackground { get; set; } = false;
-    public bool VramReduceRenderScale { get; set; } = true;
-    public bool VramLowFrameLatency { get; set; } = true;
+    public bool VramReduceRenderScale { get; set; } = false;
+    public bool VramLowFrameLatency { get; set; } = false;
     public bool ShrinkWindowOnBackground { get; set; } = false;
     public int ShrinkWindowWidth { get; set; } = 360;
     public int ShrinkWindowHeight { get; set; } = 202;
     public bool PotatoTexturesEnabled { get; set; } = false;
-    public int PotatoTextureMipSkip { get; set; } = 3; // 2 = Low (-93% tex VRAM), 3 = Ultra PS1 (-98% tex VRAM)
+    public int PotatoTextureMipSkip { get; set; } = 3;
     public Dictionary<string, uint> SavedVramOriginalSettings { get; set; } = new(StringComparer.Ordinal);
 }
 
