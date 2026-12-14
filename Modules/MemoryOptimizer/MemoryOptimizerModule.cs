@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime;
@@ -14,10 +15,11 @@ using FrenzyTweaks.Windows;
 namespace FrenzyTweaks.Modules.MemoryOptimizer;
 
 /// <summary>
-/// Clean-room Windows, .NET & DirectX 11 RAM + Background CPU optimizer for multi-instance FFXIV setups.
-/// Uses standard documented Microsoft APIs:
+/// Clean-room Windows, .NET & DirectX 11 RAM + VRAM + Background CPU optimizer for multi-instance FFXIV setups.
+/// Uses standard documented Microsoft & Dalamud APIs:
 /// - kernel32.dll: GetCurrentProcess, K32EmptyWorkingSet, SetProcessWorkingSetSizeEx, GetProcessHeaps, HeapCompact
-/// - DirectX 11 / DXGI: IDXGIDevice3::Trim()
+/// - DirectX 11 / DXGI: IDXGIDevice1::SetMaximumFrameLatency, IDXGIDevice3::Trim, IDXGIAdapter3::QueryVideoMemoryInfo
+/// - Dalamud IGameConfig: Safe reversible VRAM Saver profile (LOD, Shadows, Display Limit, SSAO, 3D Render Scale)
 /// - .NET: GCSettings.LargeObjectHeapCompactionMode + GC.Collect
 /// - user32.dll: GetForegroundWindow + GetWindowThreadProcessId
 /// </summary>
@@ -45,8 +47,18 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 
-    // COM delegates for IUnknown::QueryInterface, IUnknown::Release, IDXGIDevice3::Trim
+    // ── Standard DXGI COM IIDs & Delegates ──
     private static readonly Guid IidDxgiDevice3 = new("6007896c-3244-4afd-bf18-a6d3beda5023");
+    private static readonly Guid IidDxgiAdapter3 = new("645967a4-1392-4310-a798-8053ce3e93fd");
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DxgiQueryVideoMemoryInfo
+    {
+        public ulong Budget;
+        public ulong CurrentUsage;
+        public ulong AvailableForReservation;
+        public ulong CurrentReservation;
+    }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int QueryInterfaceDelegate(nint thisPtr, ref Guid riid, out nint ppvObject);
@@ -55,7 +67,34 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     private delegate uint ReleaseDelegate(nint thisPtr);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetAdapterDelegate(nint thisPtr, out nint pAdapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int SetMaximumFrameLatencyDelegate(nint thisPtr, uint maxLatency);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void DxgiTrimDelegate(nint thisPtr);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int QueryVideoMemoryInfoDelegate(nint thisPtr, uint nodeIndex, uint memorySegmentGroup, out DxgiQueryVideoMemoryInfo info);
+
+    // Native FFXIV SystemConfig options that drive the largest VRAM allocations (Render Targets, Shadow Maps, Textures)
+    private static readonly (string OptionName, uint LowVramValue, bool IsRenderScale)[] VramSaverProfile =
+    [
+        ("LODType_DX11",               1,  false), // Enable LOD for distant objects
+        ("ShadowLOD_DX11",             1,  false), // Enable Shadow LOD
+        ("ShadowTextureSizeType_DX11", 0,  false), // Low 512px shadow maps (cuts ~150-300MB)
+        ("ShadowSoftShadowType_DX11",  0,  false), // Weak soft shadows
+        ("OcclusionCulling_DX11",      1,  false), // Enable occlusion culling
+        ("DisplayObjectLimitType",     4,  false), // Minimum displayed players/objects
+        ("SSAO_DX11",                  0,  false), // Disable HBAO+/GTAO render targets
+        ("Glare_DX11",                 0,  false), // Disable glare buffer
+        ("WaterWet_DX11",              0,  false), // Disable wet surface buffer
+        ("ParallaxOcclusion_DX11",     0,  false), // Normal parallax
+        ("GrassQuality_DX11",          0,  false), // Off grass
+        ("DynamicRezoType",            1,  true),  // Enable Dynamic Resolution
+        ("GraphicsRezoScale",          50, true),  // 50% 3D Resolution Scale (75% fewer render target pixels!)
+    ];
 
     private readonly MemoryOptimizerConfig cfg;
     private readonly int currentPid;
@@ -65,6 +104,8 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     private bool isWindowFocused = true;
     private double lostFocusAtSec = -1;
     private bool trimmedSinceFocusLost;
+    private bool vramSaverAppliedNow;
+    private bool vramSaverAppliedByBackground;
     private double nextAutoTrimSec;
     private double nextStatsSampleSec;
     private uint lastTerritoryId;
@@ -75,6 +116,8 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     public long WorkingSetBytes { get; private set; }
     public long PrivateBytes { get; private set; }
     public long ManagedHeapBytes { get; private set; }
+    public long VramUsageBytes { get; private set; }
+    public long VramBudgetBytes { get; private set; }
     public long LastFreedBytes { get; private set; }
     public long LastBeforeBytes { get; private set; }
     public long LastAfterBytes { get; private set; }
@@ -88,24 +131,46 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     public FontAwesomeIcon Icon => FontAwesomeIcon.Microchip;
     public string CategoryEn => "Performance";
     public string CategoryPt => "Desempenho";
-    public string NameEn => "RAM Optimizer";
-    public string NamePt => "Otimizador de RAM";
-    public string SummaryEn => "Flushes idle physical RAM (K32EmptyWorkingSet + DXGI Trim + Native HeapCompact + .NET GC) and lowers background CPU/GPU load.";
-    public string SummaryPt => "Libera RAM física ociosa (K32EmptyWorkingSet + DXGI Trim + HeapCompact + .NET GC) e reduz CPU/GPU em segundo plano.";
+    public string NameEn => "RAM & VRAM Optimizer";
+    public string NamePt => "Otimizador RAM & VRAM";
+    public string SummaryEn => "Flushes idle physical RAM (K32EmptyWorkingSet + HeapCompact + .NET GC), trims DX11 VRAM, and provides reversible VRAM Saver mode.";
+    public string SummaryPt => "Libera RAM física ociosa (K32EmptyWorkingSet + HeapCompact + .NET GC), faz DXGI Trim e oferece Modo Economia de VRAM reversível.";
 
-    public bool IsActive => cfg.Enabled;
+    public bool IsActive => cfg.Enabled || vramSaverAppliedNow || cfg.VramSaverOnBackground;
     public bool SupportsMiniHud => true;
 
     public MemoryOptimizerModule(MemoryOptimizerConfig config)
     {
         cfg = config;
+        cfg.SavedVramOriginalSettings ??= new Dictionary<string, uint>(StringComparer.Ordinal);
         currentPid = Environment.ProcessId;
         SampleMemoryStats();
         nextAutoTrimSec = clock.Elapsed.TotalSeconds + Math.Max(5, cfg.IntervalSeconds);
+
+        // If the user explicitly left manual VRAM Saver enabled, honor it on startup
+        if (cfg.VramSaverEnabled)
+            ApplyVramSaver(byBackground: false);
     }
 
     private static bool IsPt => string.Equals(Plugin.Configuration.Language, "pt", StringComparison.OrdinalIgnoreCase);
     private static string T(string en, string pt) => IsPt ? pt : en;
+
+    public void ToggleVramSaverManual()
+    {
+        if (vramSaverAppliedNow && !vramSaverAppliedByBackground)
+        {
+            cfg.VramSaverEnabled = false;
+            RestoreVramSaverSettings();
+            Plugin.ChatGui.Print(T("[FrenzyTweaks] VRAM Saver OFF — original graphics restored.", "[FrenzyTweaks] Economia de VRAM DESLIGADA — gráficos originais restaurados."));
+        }
+        else
+        {
+            cfg.VramSaverEnabled = true;
+            ApplyVramSaver(byBackground: false);
+            Plugin.ChatGui.Print(T("[FrenzyTweaks] VRAM Saver ON — low-VRAM profile applied & DXGI trimmed!", "[FrenzyTweaks] Economia de VRAM LIGADA — perfil leve aplicado e DXGI limpo!"));
+        }
+        Plugin.Configuration.Save();
+    }
 
     public void Update()
     {
@@ -113,7 +178,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
 
         var now = clock.Elapsed.TotalSeconds;
 
-        // 1. Sample live memory stats once per second
+        // 1. Sample live RAM + VRAM stats once per second
         if (now >= nextStatsSampleSec)
         {
             nextStatsSampleSec = now + 1.0;
@@ -121,9 +186,27 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             UpdateWindowFocusState(now);
         }
 
+        // 2. Automatic Background VRAM Saver (even if periodic RAM auto-trim is off)
+        if (cfg.VramSaverOnBackground && !cfg.VramSaverEnabled)
+        {
+            if (!isWindowFocused && !vramSaverAppliedNow && lostFocusAtSec >= 0
+                && (now - lostFocusAtSec) >= Math.Max(1, cfg.BackgroundDelaySeconds))
+            {
+                var inCombat = Plugin.ClientState.IsLoggedIn && Plugin.Condition[ConditionFlag.InCombat];
+                if (!cfg.SkipInCombat || !inCombat)
+                {
+                    ApplyVramSaver(byBackground: true);
+                }
+            }
+            else if (isWindowFocused && vramSaverAppliedNow && vramSaverAppliedByBackground)
+            {
+                RestoreVramSaverSettings();
+            }
+        }
+
         if (!cfg.Enabled) return;
 
-        // 2. Background FPS / CPU throttle when unfocused (multi-box friendly)
+        // 3. Background FPS / CPU throttle when unfocused (multi-box friendly)
         if (cfg.BackgroundCpuThrottle && !isWindowFocused && cfg.BackgroundSleepMs > 0)
         {
             var inCombat = Plugin.ClientState.IsLoggedIn && Plugin.Condition[ConditionFlag.InCombat];
@@ -133,7 +216,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             }
         }
 
-        // 3. Zone change detection -> delayed trim once new zone settles
+        // 4. Zone change detection -> delayed trim once new zone settles
         if (cfg.TrimOnZoneChange && Plugin.ClientState.IsLoggedIn)
         {
             var terr = Plugin.ClientState.TerritoryType;
@@ -153,7 +236,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             }
         }
 
-        // 4. Trim shortly after window loses focus (Multi-box mode)
+        // 5. Trim shortly after window loses focus (Multi-box mode)
         if (cfg.TrimOnBackground && !isWindowFocused && !trimmedSinceFocusLost && lostFocusAtSec >= 0)
         {
             if (now - lostFocusAtSec >= Math.Max(1, cfg.BackgroundDelaySeconds))
@@ -168,7 +251,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             }
         }
 
-        // 5. Periodic auto-trim
+        // 6. Periodic auto-trim
         if (cfg.AutoTrimPeriodic && now >= nextAutoTrimSec)
         {
             nextAutoTrimSec = now + Math.Max(5, cfg.IntervalSeconds);
@@ -224,6 +307,86 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
         return true;
     }
 
+    // ════════════════════════════════════════════════════════════════════════
+    //  VRAM SAVER (SAFE NATIVE FFXIV SYSTEMCONFIG + DXGI TRIM)
+    // ════════════════════════════════════════════════════════════════════════
+
+    private void ApplyVramSaver(bool byBackground)
+    {
+        try
+        {
+            var appliedCount = 0;
+            var savedNewBackup = false;
+
+            foreach (var (optName, lowVal, isRenderScale) in VramSaverProfile)
+            {
+                if (isRenderScale && !cfg.VramReduceRenderScale) continue;
+
+                if (Plugin.GameConfig.System.TryGetUInt(optName, out var currentVal))
+                {
+                    // Only save the user's true original value if not already backed up
+                    if (!cfg.SavedVramOriginalSettings.ContainsKey(optName))
+                    {
+                        cfg.SavedVramOriginalSettings[optName] = currentVal;
+                        savedNewBackup = true;
+                    }
+
+                    if (currentVal != lowVal)
+                    {
+                        Plugin.GameConfig.System.Set(optName, lowVal);
+                        appliedCount++;
+                    }
+                }
+            }
+
+            if (savedNewBackup)
+                Plugin.Configuration.Save();
+
+            vramSaverAppliedNow = true;
+            vramSaverAppliedByBackground = byBackground;
+
+            var dxgiOk = TryTrimDxgiDevice(cfg.VramLowFrameLatency);
+            SampleVramStats();
+            Plugin.Log.Info($"[MemoryOptimizer] VRAM Saver applied (bg={byBackground}, changed={appliedCount}, dxgiTrim={dxgiOk}, vram={FormatMb(VramUsageBytes)}).");
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[MemoryOptimizer] Failed to apply VRAM Saver.");
+        }
+    }
+
+    public void RestoreVramSaverSettings()
+    {
+        try
+        {
+            var restoredCount = 0;
+            foreach (var (optName, origVal) in cfg.SavedVramOriginalSettings)
+            {
+                if (Plugin.GameConfig.System.TryGetUInt(optName, out var curVal) && curVal != origVal)
+                {
+                    Plugin.GameConfig.System.Set(optName, origVal);
+                    restoredCount++;
+                }
+            }
+
+            cfg.SavedVramOriginalSettings.Clear();
+            cfg.VramSaverEnabled = false;
+            vramSaverAppliedNow = false;
+            vramSaverAppliedByBackground = false;
+            Plugin.Configuration.Save();
+
+            Plugin.Log.Info($"[MemoryOptimizer] Restored {restoredCount} original graphics settings.");
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "[MemoryOptimizer] Failed to restore original VRAM Saver settings.");
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  RAM + DXGI TRIM ENGINE
+    // ════════════════════════════════════════════════════════════════════════
+
     public void TrimMemoryNow(string reason = "Manual")
     {
         try
@@ -231,6 +394,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             using var proc = Process.GetCurrentProcess();
             proc.Refresh();
             var before = proc.WorkingSet64;
+            var vramBefore = VramUsageBytes;
 
             // 1. Full .NET Managed Heap & LOH compaction (frees Dalamud/plugin C# RAM)
             if (cfg.CompactDotNetHeap)
@@ -244,8 +408,8 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             // 2. Compact all native process heaps (coalesces fragmented native allocations)
             var heapsCompacted = CompactNativeProcessHeaps();
 
-            // 3. DirectX 11 / DXGI Trim (asks GPU driver to release temporary video/shared memory caches)
-            var dxgiOk = TryTrimDxgiDevice();
+            // 3. DirectX 11 / DXGI Trim (slot 17) + optional SetMaximumFrameLatency(1) (slot 12)
+            var dxgiOk = TryTrimDxgiDevice(cfg.VramLowFrameLatency);
 
             // 4. Flush Windows Working Set using guaranteed PROCESS_ALL_ACCESS pseudo-handle (-1)
             var hProc = GetCurrentProcess();
@@ -266,6 +430,9 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             WorkingSetBytes = after;
             PrivateBytes = proc.PrivateMemorySize64;
             ManagedHeapBytes = GC.GetTotalMemory(false);
+            SampleVramStats();
+
+            var vramDelta = vramBefore > 0 && VramUsageBytes > 0 ? Math.Max(0, vramBefore - VramUsageBytes) : 0;
 
             LastBeforeBytes = before;
             LastAfterBytes = after;
@@ -274,9 +441,9 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             TrimCount++;
             LastTrimLocalTime = DateTime.Now;
             LastTrimReason = reason;
-            LastTrimDetail = $"WS:{(k32Ok || wsSizeOk ? "OK" : $"ERR({k32Err}/{wsSizeErr})")} • DXGI:{(dxgiOk ? "OK" : "N/A")} • Heaps:{heapsCompacted}";
+            LastTrimDetail = $"WS:{(k32Ok || wsSizeOk ? "OK" : $"ERR({k32Err}/{wsSizeErr})")} • DXGI:{(dxgiOk ? "OK" : "N/A")}{(vramDelta > 0 ? $" (-{FormatMb(vramDelta)})" : "")} • Heaps:{heapsCompacted}";
 
-            Plugin.Log.Info($"[MemoryOptimizer] Trim ({reason}): {FormatMb(before)} -> {FormatMb(after)} (-{FormatMb(freed)}) [{LastTrimDetail}]");
+            Plugin.Log.Info($"[MemoryOptimizer] Trim ({reason}): RAM {FormatMb(before)} -> {FormatMb(after)} (-{FormatMb(freed)}) | VRAM {FormatMb(VramUsageBytes)} [{LastTrimDetail}]");
         }
         catch (Exception ex)
         {
@@ -311,7 +478,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
         }
     }
 
-    private static bool TryTrimDxgiDevice()
+    private static bool TryTrimDxgiDevice(bool setLowFrameLatency)
     {
         try
         {
@@ -321,7 +488,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             var d3d11Dev = (nint)gfxDevice->D3D11Forwarder;
             if (d3d11Dev == nint.Zero) return false;
 
-            // Call IUnknown::QueryInterface(IID_IDXGIDevice3) via COM vtable slot 0
+            // IUnknown::QueryInterface(IID_IDXGIDevice3) via vtable slot 0
             var vtable = *(nint*)d3d11Dev;
             if (vtable == nint.Zero) return false;
 
@@ -333,9 +500,19 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
 
             try
             {
-                // IDXGIDevice3 inherits: IUnknown(3) + IDXGIObject(4) + IDXGIDevice(5) + IDXGIDevice1(2) + IDXGIDevice2(2) -> Trim is slot 16
                 var dxgiVtable = *(nint*)dxgiDev3;
-                var trimPtr = *((nint*)dxgiVtable + 16);
+
+                // Optional: IDXGIDevice1::SetMaximumFrameLatency(1) is vtable slot 12
+                if (setLowFrameLatency)
+                {
+                    var latPtr = *((nint*)dxgiVtable + 12);
+                    var latFn = Marshal.GetDelegateForFunctionPointer<SetMaximumFrameLatencyDelegate>(latPtr);
+                    _ = latFn(dxgiDev3, 1);
+                }
+
+                // IDXGIDevice3::Trim() is vtable slot 17:
+                // IUnknown(3) + IDXGIObject(4) + IDXGIDevice(5) + IDXGIDevice1(2) + IDXGIDevice2(3) = 17
+                var trimPtr = *((nint*)dxgiVtable + 17);
                 var trimFn = Marshal.GetDelegateForFunctionPointer<DxgiTrimDelegate>(trimPtr);
                 trimFn(dxgiDev3);
                 return true;
@@ -354,6 +531,73 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
         }
     }
 
+    private void SampleVramStats()
+    {
+        try
+        {
+            var gfxDevice = Device.Instance();
+            if (gfxDevice == null) return;
+
+            var d3d11Dev = (nint)gfxDevice->D3D11Forwarder;
+            if (d3d11Dev == nint.Zero) return;
+
+            var vtable = *(nint*)d3d11Dev;
+            if (vtable == nint.Zero) return;
+
+            var qi = Marshal.GetDelegateForFunctionPointer<QueryInterfaceDelegate>(*(nint*)vtable);
+            var iidDev3 = IidDxgiDevice3;
+            if (qi(d3d11Dev, ref iidDev3, out var dxgiDev) != 0 || dxgiDev == nint.Zero) return;
+
+            try
+            {
+                // IDXGIDevice::GetAdapter is slot 7
+                var devVtable = *(nint*)dxgiDev;
+                var getAdapter = Marshal.GetDelegateForFunctionPointer<GetAdapterDelegate>(*((nint*)devVtable + 7));
+                if (getAdapter(dxgiDev, out var adapter) != 0 || adapter == nint.Zero) return;
+
+                try
+                {
+                    var adVtable = *(nint*)adapter;
+                    var adQi = Marshal.GetDelegateForFunctionPointer<QueryInterfaceDelegate>(*(nint*)adVtable);
+                    var iidAd3 = IidDxgiAdapter3;
+                    if (adQi(adapter, ref iidAd3, out var adapter3) != 0 || adapter3 == nint.Zero) return;
+
+                    try
+                    {
+                        // IDXGIAdapter3::QueryVideoMemoryInfo is slot 14:
+                        // IUnknown(3) + IDXGIObject(4) + IDXGIAdapter(3) + IDXGIAdapter1(1) + IDXGIAdapter2(1) + Reg/UnregHcp(2) = 14
+                        var ad3Vtable = *(nint*)adapter3;
+                        var qvmi = Marshal.GetDelegateForFunctionPointer<QueryVideoMemoryInfoDelegate>(*((nint*)ad3Vtable + 14));
+                        if (qvmi(adapter3, 0, 0 /* LOCAL VRAM */, out var info) == 0 && info.Budget > 0)
+                        {
+                            VramUsageBytes = (long)info.CurrentUsage;
+                            VramBudgetBytes = (long)info.Budget;
+                        }
+                    }
+                    finally
+                    {
+                        var ad3Vtable = *(nint*)adapter3;
+                        Marshal.GetDelegateForFunctionPointer<ReleaseDelegate>(*((nint*)ad3Vtable + 2))(adapter3);
+                    }
+                }
+                finally
+                {
+                    var adVtable = *(nint*)adapter;
+                    Marshal.GetDelegateForFunctionPointer<ReleaseDelegate>(*((nint*)adVtable + 2))(adapter);
+                }
+            }
+            finally
+            {
+                var devVtable = *(nint*)dxgiDev;
+                Marshal.GetDelegateForFunctionPointer<ReleaseDelegate>(*((nint*)devVtable + 2))(dxgiDev);
+            }
+        }
+        catch
+        {
+            // Keep last valid VRAM sample on transient errors
+        }
+    }
+
     private void SampleMemoryStats()
     {
         try
@@ -364,10 +608,13 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             ManagedHeapBytes = GC.GetTotalMemory(false);
         }
         catch { }
+
+        SampleVramStats();
     }
 
     private static string FormatMb(long bytes)
     {
+        if (bytes <= 0) return "—";
         var mb = bytes / (1024.0 * 1024.0);
         return mb >= 1024.0 ? $"{mb / 1024.0:F2} GB" : $"{mb:F0} MB";
     }
@@ -380,16 +627,21 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     {
         var dirty = false;
         var scale = ImGuiHelpers.GlobalScale;
-        var availW = MathF.Max(320f, ImGui.GetContentRegionAvail().X - 4f * scale);
+        var availW = MathF.Max(360f, ImGui.GetContentRegionAvail().X - 4f * scale);
 
-        // ── Top Telemetry Metric Tiles (3 equal-width tiles) ──
-        var gap = 10f * scale;
-        var tileW = (availW - gap * 2f) / 3f;
-        UiControls.DrawMetricTile(T("PHYSICAL RAM (WORKING SET)", "RAM FÍSICA (WORKING SET)"), FormatMb(WorkingSetBytes), Theme.GreenAccent, tileW);
+        // ── Top Telemetry Metric Tiles (4 equal-width tiles: RAM, Private, .NET, VRAM) ──
+        var gap = 8f * scale;
+        var tileW = (availW - gap * 3f) / 4f;
+        UiControls.DrawMetricTile(T("PHYSICAL RAM", "RAM FÍSICA"), FormatMb(WorkingSetBytes), Theme.GreenAccent, tileW);
         ImGui.SameLine(0f, gap);
-        UiControls.DrawMetricTile(T("COMMITTED (PRIVATE)", "ALOCADA (PRIVATE)"), FormatMb(PrivateBytes), Theme.CyanAccent, tileW);
+        UiControls.DrawMetricTile(T("COMMITTED", "ALOCADA"), FormatMb(PrivateBytes), Theme.CyanAccent, tileW);
         ImGui.SameLine(0f, gap);
-        UiControls.DrawMetricTile(T("DALAMUD .NET HEAP", "HEAP .NET (PLUGINS)"), FormatMb(ManagedHeapBytes), Theme.YellowMain, tileW);
+        UiControls.DrawMetricTile(T(".NET HEAP", "HEAP .NET"), FormatMb(ManagedHeapBytes), Theme.YellowMain, tileW);
+        ImGui.SameLine(0f, gap);
+        var vramText = VramUsageBytes > 0
+            ? (VramBudgetBytes > 0 ? $"{FormatMb(VramUsageBytes)} / {FormatMb(VramBudgetBytes)}" : FormatMb(VramUsageBytes))
+            : "N/A";
+        UiControls.DrawMetricTile(T("GPU VRAM", "VRAM GPU"), vramText, new Vector4(0.86f, 0.45f, 1.00f, 1f), tileW);
 
         ImGui.Dummy(new Vector2(0f, 10f * scale));
 
@@ -411,27 +663,37 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
 
             ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.14f, 0.56f, 0.36f, 1f));
             ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.18f, 0.68f, 0.44f, 1f));
-            if (ImGui.Button(T("Trim RAM Now (/ftram)", "Limpar RAM Agora (/ftram)"), new Vector2(210f * scale, 32f * scale)))
+            if (ImGui.Button(T("Trim RAM & VRAM (/ftram)", "Limpar RAM & VRAM (/ftram)"), new Vector2(220f * scale, 32f * scale)))
                 TrimMemoryNow("Manual");
             ImGui.PopStyleColor(2);
 
-            ImGui.SameLine(0f, 12f * scale);
-            ImGui.SetCursorPosY(ImGui.GetCursorPosY() + 6f * scale);
-            ImGui.TextColored(Theme.TextMuted,
-                T($"Session: {TrimCount} trims  •  Cumulative freed: {FormatMb(SessionTotalFreedBytes)}",
-                  $"Sessão: {TrimCount} limpezas  •  Total liberado: {FormatMb(SessionTotalFreedBytes)}"));
+            ImGui.SameLine(0f, 10f * scale);
+            var vramBtnCol = vramSaverAppliedNow ? new Vector4(0.82f, 0.24f, 0.28f, 1f) : Theme.PurpleMain;
+            var vramBtnHov = vramSaverAppliedNow ? new Vector4(0.94f, 0.34f, 0.38f, 1f) : Theme.PurpleBright;
+            ImGui.PushStyleColor(ImGuiCol.Button, vramBtnCol);
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, vramBtnHov);
+            if (ImGui.Button(vramSaverAppliedNow
+                    ? T("Disable VRAM Saver (/ftvram)", "Desligar Economia VRAM (/ftvram)")
+                    : T("Enable VRAM Saver (/ftvram)", "Ativar Economia VRAM (/ftvram)"),
+                new Vector2(225f * scale, 32f * scale)))
+            {
+                ToggleVramSaverManual();
+            }
+            ImGui.PopStyleColor(2);
 
             if (!string.IsNullOrEmpty(LastTrimDetail) && LastTrimLocalTime.HasValue)
             {
                 ImGui.Dummy(new Vector2(0f, 4f * scale));
-                UiControls.InsetNote($"[{LastTrimLocalTime:HH:mm:ss}]  {LastTrimDetail}");
+                UiControls.InsetNote($"[{LastTrimLocalTime:HH:mm:ss}]  {LastTrimDetail}  •  " +
+                    T($"Session: {TrimCount} trims (-{FormatMb(SessionTotalFreedBytes)})",
+                      $"Sessão: {TrimCount} limpezas (-{FormatMb(SessionTotalFreedBytes)})"));
             }
 
             ImGui.Dummy(new Vector2(0f, 4f * scale));
             var enabled = cfg.Enabled;
             if (UiControls.SettingToggleRow(
                 "ram_enabled",
-                T("Enable Automatic Optimization", "Ativar Otimização Automática"),
+                T("Enable Automatic RAM Optimization", "Ativar Otimização Automática de RAM"),
                 ref enabled,
                 T("Off by default. Turn on to automatically keep RAM low in background, on zone change, or periodically.",
                   "Desligado por padrão. Ative para manter a RAM baixa automaticamente em segundo plano, ao trocar de zona ou periodicamente.")))
@@ -441,13 +703,62 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             }
         }
 
-        // ── Card 2: Multi-Box & Auto-Trim Rules ──
+        // ── Card 2: VRAM Saver & GPU Optimizer (DirectX 11) ──
+        using (UiCard.Begin(T("VRAM Saver & GPU Optimizer (DirectX 11)", "Economia de VRAM & Otimizador GPU (DirectX 11)")))
+        {
+            var vramBg = cfg.VramSaverOnBackground;
+            if (UiControls.SettingToggleRow(
+                "vram_bg",
+                T("Auto VRAM Saver when window loses focus (Multi-Box)", "Economia de VRAM automática em segundo plano (Multi-Box)"),
+                ref vramBg,
+                T("Off by default. Lowers shadow maps, LOD, display limit, SSAO & 3D scale in background, and restores 100% when focused.",
+                  "Desligado por padrão. Reduz sombras, LOD, limite de jogadores, SSAO e escala 3D em segundo plano e restaura 100% ao focar.")))
+            {
+                cfg.VramSaverOnBackground = vramBg;
+                if (!vramBg && vramSaverAppliedNow && vramSaverAppliedByBackground)
+                    RestoreVramSaverSettings();
+                dirty = true;
+            }
+
+            var redScale = cfg.VramReduceRenderScale;
+            if (UiControls.SettingToggleRow(
+                "vram_scale",
+                T("Drop 3D Resolution Scale to 50% during VRAM Saver", "Reduzir Escala de Resolução 3D para 50% na Economia de VRAM"),
+                ref redScale,
+                T("Biggest VRAM savings (cuts 75% of GPU render target pixels). Restored automatically when VRAM Saver turns off.",
+                  "Maior ganho de VRAM (corta 75% dos pixels nos render targets da GPU). Restaurado automaticamente ao desligar.")))
+            {
+                cfg.VramReduceRenderScale = redScale;
+                dirty = true;
+            }
+
+            var lowLat = cfg.VramLowFrameLatency;
+            if (UiControls.SettingToggleRow(
+                "vram_lat",
+                T("DX11 Low Frame Latency (1 frame) + IDXGIDevice3::Trim", "Latência Mínima DX11 (1 frame) + IDXGIDevice3::Trim"),
+                ref lowLat,
+                T("Reduces queued GPU backbuffers and flushes DirectX driver caches during trims.",
+                  "Reduz backbuffers enfileirados na GPU e esvazia caches do driver DirectX durante limpezas.")))
+            {
+                cfg.VramLowFrameLatency = lowLat;
+                dirty = true;
+            }
+
+            if (cfg.SavedVramOriginalSettings.Count > 0)
+            {
+                ImGui.Dummy(new Vector2(0f, 4f * scale));
+                if (ImGui.SmallButton(T("Restore Original Graphics Settings Now", "Restaurar Configurações Gráficas Originais Agora")))
+                    RestoreVramSaverSettings();
+            }
+        }
+
+        // ── Card 3: Multi-Box & Auto-Trim Rules ──
         using (UiCard.Begin(T("Multi-Box & Auto-Trim Rules", "Regras de Multi-Box & Limpeza Automática")))
         {
             var trimBg = cfg.TrimOnBackground;
             if (UiControls.SettingToggleRow(
                 "ram_bg",
-                T("Trim when window loses focus (Multi-Box)", "Limpar ao tirar o foco da janela (Multi-Box)"),
+                T("Trim RAM when window loses focus (Multi-Box)", "Limpar RAM ao tirar o foco da janela (Multi-Box)"),
                 ref trimBg,
                 T("Automatically flushes idle RAM shortly after you alt-tab to another FFXIV client.",
                   "Libera a RAM ociosa logo após você dar alt-tab para outra janela do FFXIV.")))
@@ -456,7 +767,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
                 dirty = true;
             }
 
-            if (cfg.TrimOnBackground)
+            if (cfg.TrimOnBackground || cfg.VramSaverOnBackground)
             {
                 var bgDelay = cfg.BackgroundDelaySeconds;
                 if (UiControls.SettingSliderIntRow(
@@ -537,7 +848,7 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
             }
         }
 
-        // ── Card 3: Engine & Background CPU Saver ──
+        // ── Card 4: Engine & Background CPU Saver ──
         using (UiCard.Begin(T("Engine & Background CPU Saver", "Motor & Economia de CPU em Segundo Plano")))
         {
             var emptyWs = cfg.UseEmptyWorkingSet;
@@ -598,10 +909,15 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     public void DrawMiniHud()
     {
         ImGui.TextColored(Theme.GreenAccent, $"RAM: {FormatMb(WorkingSetBytes)}");
+        if (VramUsageBytes > 0)
+        {
+            ImGui.SameLine(0, 8f);
+            ImGui.TextColored(new Vector4(0.86f, 0.45f, 1.00f, 1f), $"VRAM: {FormatMb(VramUsageBytes)}");
+        }
         ImGui.SameLine(0, 10f);
         ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.14f, 0.56f, 0.36f, 1f));
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.18f, 0.68f, 0.44f, 1f));
-        if (ImGui.SmallButton(T("Trim Now", "Limpar")))
+        if (ImGui.SmallButton(T("Trim", "Limpar")))
             TrimMemoryNow("MiniHUD");
         ImGui.PopStyleColor(2);
     }
@@ -609,5 +925,8 @@ public sealed unsafe class MemoryOptimizerModule : ITweakModule
     public void Dispose()
     {
         disposed = true;
+        // Restore user's original graphics if background VRAM Saver was temporarily active
+        if (vramSaverAppliedNow && vramSaverAppliedByBackground)
+            RestoreVramSaverSettings();
     }
 }

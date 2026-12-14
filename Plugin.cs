@@ -25,12 +25,14 @@ public sealed class Plugin : IDalamudPlugin
     private const string CommandKbLoop = "/ftloop";
     private const string CommandTribes = "/fttribes";
     private const string CommandRamTrim = "/ftram";
+    private const string CommandVramToggle = "/ftvram";
 
     [PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
     [PluginService] internal static IClientState ClientState { get; private set; } = null!;
     [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
+    [PluginService] internal static IGameConfig GameConfig { get; private set; } = null!;
     [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
     [PluginService] internal static IChatGui ChatGui { get; private set; } = null!;
@@ -91,6 +93,10 @@ public sealed class Plugin : IDalamudPlugin
         {
             HelpMessage = "Trim FFXIV Working Set RAM and compact .NET heap immediately."
         });
+        CommandManager.AddHandler(CommandVramToggle, new CommandInfo((_, _) => MemoryOptimizer.ToggleVramSaverManual())
+        {
+            HelpMessage = "Toggle VRAM Saver mode (lowers GPU shadows/LOD/effects/render scale & trims DXGI)."
+        });
 
         PluginInterface.UiBuilder.Draw += DrawUI;
         PluginInterface.UiBuilder.OpenConfigUi += OpenMainUi;
@@ -133,6 +139,7 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.RemoveHandler(CommandKbLoop);
         CommandManager.RemoveHandler(CommandTribes);
         CommandManager.RemoveHandler(CommandRamTrim);
+        CommandManager.RemoveHandler(CommandVramToggle);
 
         WindowSystem.RemoveAllWindows();
         MainWindow.Dispose();

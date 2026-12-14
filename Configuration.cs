@@ -68,6 +68,13 @@ public sealed class MemoryOptimizerConfig
     public bool CompactDotNetHeap { get; set; } = true;
     public bool BackgroundCpuThrottle { get; set; } = false;
     public int BackgroundSleepMs { get; set; } = 50;
+
+    // VRAM Saver & DX11 GPU Optimizer (all OFF by default)
+    public bool VramSaverEnabled { get; set; } = false;
+    public bool VramSaverOnBackground { get; set; } = false;
+    public bool VramReduceRenderScale { get; set; } = true;
+    public bool VramLowFrameLatency { get; set; } = true;
+    public Dictionary<string, uint> SavedVramOriginalSettings { get; set; } = new(StringComparer.Ordinal);
 }
 
 [Serializable]
