@@ -177,17 +177,18 @@ public sealed class MainWindow : Window, IDisposable
         ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.95f, 0.32f, 0.38f, 0.92f));
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(1.00f, 0.44f, 0.49f, 1.00f));
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.80f, 0.22f, 0.28f, 1.00f));
-        if (ImGui.Button(T("♥ Apoiar", "♥ Ko-fi"), new Vector2(kofiW, btnH)))
-        {
-            try { Process.Start(new ProcessStartInfo("https://ko-fi.com/n0way02") { UseShellExecute = true }); }
-            catch { }
-        }
+        if (ImGui.Button(T("♥ Apoiar", "♥ Support"), new Vector2(kofiW, btnH)))
+            ImGui.OpenPopup("##FtSupportMenu");
         ImGui.PopStyleColor(3);
         if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Support me on Ko-fi or Patreon");
+        if (ImGui.BeginPopup("##FtSupportMenu"))
         {
-            ImGui.SetTooltip("Support me on Ko-fi\nhttps://ko-fi.com/n0way02");
-            if (ImGui.IsMouseClicked(ImGuiMouseButton.Right))
-                ImGui.SetClipboardText("https://ko-fi.com/n0way02");
+            if (ImGui.MenuItem("Ko-fi  (ko-fi.com/n0way02)"))
+                try { Process.Start(new ProcessStartInfo("https://ko-fi.com/n0way02") { UseShellExecute = true }); } catch { }
+            if (ImGui.MenuItem("Patreon  (patreon.com/cw/n0way02)"))
+                try { Process.Start(new ProcessStartInfo("https://www.patreon.com/cw/n0way02") { UseShellExecute = true }); } catch { }
+            ImGui.EndPopup();
         }
 
         ImGui.SetCursorScreenPos(new Vector2(origin.X, end.Y));

@@ -3,7 +3,7 @@
     "Author": "n0way02",
     "Name": "FrenzyTweaks",
     "InternalName": "FrenzyTweaks",
-    "AssemblyVersion": "1.1.5.0",
+    "AssemblyVersion": "1.1.5.1",
     "Punchline": "All-in-One FFXIV QoL Suite — RAM & VRAM Ultra-Potato Optimizer, Allied Societies & Keybound Brawler!",
     "Description": "Modular All-in-One Quality-of-Life & Performance suite for FFXIV (Dalamud) with a modern royal-purple sidebar UI. Includes: RAM & VRAM Optimizer (K32EmptyWorkingSet + DXGI Trim + Live GPU VRAM Monitor + Reversible Ultra-Potato VRAM Saver + PS1 Smooth 3D Textures DX11 mip-skip hook + Tiny Background Window + Background CPU Saver), Allied Societies / Beast Tribes daily auto-runner, and Keybound Brawler auto-typer & Auto-Loop farmer. Bilingual EN / PT-BR UI.",
     "Changelog": "v1.1.5.0: Added Ultra-Potato Mode (everything OFF by default)! Includes Instant PS1 Smooth 3D Textures DX11 PSSetSamplers LOD hook (no teleport needed, keeps UI/fonts/icons crisp), Automatic Tiny Window in Background for Windowed & Borderless (360x202 to cut ~80-90% of render-target VRAM and auto-restore on focus), and expanded Ultra-Potato SystemConfig profile!",
