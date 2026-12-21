@@ -141,14 +141,15 @@ public sealed class MainWindow : Window, IDisposable
             }
         }
 
-        // Right-aligned controls: Mini HUD + EN/PT + Patreon/Ko-fi split pill
+        // Right-aligned controls: Mini HUD + Report Bug + EN/PT + Patreon/Ko-fi split pill
         var btnH = ImGui.GetFrameHeight();
         var supportH = MathF.Max(30f * scale, btnH);
         var kofiW = 86f * scale;
+        var bugW = 84f * scale;
         var langW = 64f * scale;
         var miniW = activeModule.SupportsMiniHud ? 82f * scale : 0f;
         var gap = 8f * scale;
-        var totalRight = kofiW + langW + gap + (miniW > 0 ? miniW + gap : 0f);
+        var totalRight = bugW + gap + langW + gap + kofiW + (miniW > 0 ? miniW + gap : 0f);
         var rightStartX = MathF.Max(origin.X + 200f * scale, end.X - padX - totalRight);
 
         ImGui.SetCursorScreenPos(new Vector2(rightStartX, midY - btnH * 0.5f));
@@ -167,6 +168,17 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.SameLine(0, gap);
         }
 
+        ImGui.PushStyleColor(ImGuiCol.Button, Theme.BgSurface);
+        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.72f, 0.22f, 0.22f, 1f));
+        if (ImGui.Button(T("Reportar Bug", "Report Bug"), new Vector2(bugW, btnH)))
+        {
+            try { Process.Start(new ProcessStartInfo("https://github.com/n0way02/FrenzyTweaks/issues/new") { UseShellExecute = true }); } catch { }
+        }
+        ImGui.PopStyleColor(2);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(T("Abrir GitHub Issues para reportar um bug ou sugerir melhoria", "Open GitHub Issues to report a bug or suggest a feature"));
+
+        ImGui.SameLine(0, gap);
         var isEn = config.Language == "en";
         if (ImGui.Button(isEn ? "EN / PT" : "PT / EN", new Vector2(langW, btnH)))
         {
@@ -174,7 +186,7 @@ public sealed class MainWindow : Window, IDisposable
             config.Save();
         }
 
-        var supportX = rightStartX + (miniW > 0 ? miniW + gap : 0f) + langW + gap;
+        var supportX = rightStartX + (miniW > 0 ? miniW + gap : 0f) + bugW + gap + langW + gap;
         ImGui.SetCursorScreenPos(new Vector2(supportX, midY - supportH * 0.5f));
         DrawSupportSplitPill(
             "FtSupport",
